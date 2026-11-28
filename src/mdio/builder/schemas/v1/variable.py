@@ -9,9 +9,15 @@ additional metadata.
 
 `Variable` is another class that extends the `LabeledArray`. It represents a
 variable in MDIO format. It can have coordinates and can also hold metadata.
+
+`HeaderVariable` is a standalone metadata-only variable whose content lives
+entirely in its attributes (e.g. SEG-Y file/trace headers). It does not extend
+`LabeledArray` on purpose: header variables carry no compressor, no
+coordinates, and no structured data types.
 """
 
 from typing import Any
+from typing import Literal
 
 from pydantic import Field
 
@@ -19,6 +25,7 @@ from mdio.builder.schemas.base import NamedArray
 from mdio.builder.schemas.chunk_grid import RectilinearChunkGrid
 from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.core import CamelCaseStrictModel
+from mdio.builder.schemas.dtype import FixedStringType
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.builder.schemas.v1.units import AllUnitModel
@@ -63,3 +70,21 @@ class Variable(NamedArray):
         description="Coordinates of the MDIO Variable dimensions.",
     )
     metadata: VariableMetadata | None = Field(default=None, description="Variable Metadata.")
+
+
+class HeaderVariableMetadata(CamelCaseStrictModel):
+    """Metadata for header variables."""
+
+    attributes: dict[str, Any] | None = Field(default=None, description="User attributes as key/value pairs.")
+
+
+class HeaderVariable(CamelCaseStrictModel):
+    """A metadata-only variable whose content lives in attributes."""
+
+    name: str = Field(..., description="Name of the header variable.")
+    long_name: str | None = Field(default=None, description="Fully descriptive name.")
+    data_type: Literal[ScalarType.BYTES240] | FixedStringType = Field(
+        ..., description="Type of the header (string/bytes families)."
+    )
+    dimensions: list[str] = Field(..., description="Dimension labels; empty for a scalar header.")
+    metadata: HeaderVariableMetadata | None = Field(default=None, description="Header variable metadata.")

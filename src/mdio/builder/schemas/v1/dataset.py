@@ -7,6 +7,7 @@ from pydantic import Field
 
 from mdio.builder.schemas.base import BaseDataset
 from mdio.builder.schemas.core import CamelCaseStrictModel
+from mdio.builder.schemas.v1.variable import HeaderVariable
 from mdio.builder.schemas.v1.variable import Variable
 
 
@@ -39,8 +40,12 @@ class DatasetMetadata(CamelCaseStrictModel):
 class Dataset(BaseDataset):
     """Represents an MDIO v1 dataset.
 
-    A dataset consists of variables and metadata.
+    A dataset consists of variables and metadata, and optionally metadata-only
+    header variables whose content lives in their attributes.
     """
 
     variables: list[Variable] = Field(..., description="Variables in MDIO dataset")
     metadata: DatasetMetadata = Field(..., description="Dataset metadata.")
+    header_variables: list[HeaderVariable] | None = Field(
+        default=None, description="Metadata-only header variables of the MDIO dataset."
+    )

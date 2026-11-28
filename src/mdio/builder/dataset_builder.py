@@ -6,6 +6,7 @@ from enum import Enum
 from enum import auto
 from importlib import metadata
 from typing import Any
+from typing import Literal
 
 try:
     __version__ = metadata.version("multidimio")
@@ -22,6 +23,8 @@ from mdio.builder.schemas.v1.dataset import Dataset
 from mdio.builder.schemas.v1.dataset import DatasetMetadata
 from mdio.builder.schemas.v1.variable import Coordinate
 from mdio.builder.schemas.v1.variable import CoordinateMetadata
+from mdio.builder.schemas.v1.variable import HeaderVariable
+from mdio.builder.schemas.v1.variable import HeaderVariableMetadata
 from mdio.builder.schemas.v1.variable import Variable
 from mdio.builder.schemas.v1.variable import VariableMetadata
 
@@ -60,7 +63,9 @@ class MDIODatasetBuilder:
     1. Must add dimensions first via add_dimension()
     2. Can optionally add coordinates via add_coordinate()
     3. Must add variables via add_variable()
-    4. Must call build() to create the dataset.
+    4. Can optionally add metadata-only header variables via add_header_variable()
+       (allowed at any point; scalar headers need no dimensions)
+    5. Must call build() to create the dataset.
     """
 
     def __init__(
@@ -79,6 +84,7 @@ class MDIODatasetBuilder:
         self._dimensions: list[NamedDimension] = []
         self._coordinates: list[Coordinate] = []
         self._variables: list[Variable] = []
+        self._header_variables: list[HeaderVariable] = []
         self._state = _BuilderState.INITIAL
         self._unnamed_variable_counter = 0
 
@@ -310,11 +316,80 @@ class MDIODatasetBuilder:
         self._state = _BuilderState.HAS_VARIABLES
         return self
 
+    def add_header_variable(
+        self,
+        name: str,
+        *,
+        long_name: str | None = None,
+        dimensions: tuple[str, ...] = (),
+        data_type: FixedStringType | Literal[ScalarType.BYTES240],
+        attributes: dict[str, Any] | None = None,
+    ) -> "MDIODatasetBuilder":
+        """Add a metadata-only header variable.
+
+        Unlike `add_variable`, header variables may be scalar: an empty
+        `dimensions` tuple does not require any prior `add_dimension` call.
+        Their content lives in `attributes`, not in array data.
+
+        Args:
+            name: Name of the header variable.
+            long_name: Optional fully descriptive name for the header variable.
+            dimensions: Dimension labels the header is associated with.
+                Defaults to an empty tuple for a scalar header.
+            data_type: Data type of the header. Only the string/bytes families
+                are accepted: fixed strings ('U<n>' or 'S<n>') or the raw
+                240-byte header type (ScalarType.BYTES240, 'V240').
+            attributes: Optional user attributes as key/value pairs.
+
+        Raises:
+            ValueError: If 'name' is not a non-empty string.
+                        If the name collides with an existing variable or
+                        header variable.
+                        If any referenced dimension is not already defined.
+
+        Returns:
+            self: Returns self for method chaining.
+        """
+        if not name:
+            msg = "'name' must be a non-empty string"
+            raise ValueError(msg)
+
+        # Validate that the name does not collide with existing variables or header variables
+        if next((e for e in self._variables if e.name == name), None) is not None:
+            msg = f"Adding header variable with the name {name!r} is not allowed: it collides with an existing variable"
+            raise ValueError(msg)
+        if next((e for e in self._header_variables if e.name == name), None) is not None:
+            msg = f"Adding header variable with the name {name!r} twice is not allowed"
+            raise ValueError(msg)
+
+        # Scalar headers (empty dimensions) skip dimension validation entirely;
+        # shaped headers must reference registered dimensions.
+        for dim_name in dimensions:
+            nd = _get_named_dimension(self._dimensions, dim_name)
+            if nd is None:
+                msg = f"Pre-existing dimension named {dim_name!r} is not found"
+                raise ValueError(msg)
+
+        header_metadata = None if attributes is None else HeaderVariableMetadata(attributes=attributes)
+        header = HeaderVariable(
+            name=name,
+            long_name=long_name,
+            data_type=data_type,
+            dimensions=list(dimensions),
+            metadata=header_metadata,
+        )
+        self._header_variables.append(header)
+
+        self._state = _BuilderState.HAS_VARIABLES
+        return self
+
     def build(self) -> Dataset:
         """Build the final dataset.
 
-        This function must be called after at least one dimension is added via add_dimension().
-        It will create a Dataset object with all added dimensions, coordinates, and variables.
+        This function must be called after at least one dimension is added via add_dimension(),
+        or after at least one header variable is added via add_header_variable().
+        It will create a Dataset object with all added dimensions, coordinates,
+        variables, and header variables.
 
         Raises:
             ValueError: If no dimensions have been added yet.
@@ -326,20 +401,26 @@ class MDIODatasetBuilder:
             msg = "Must add at least one dimension before building"
             raise ValueError(msg)
 
-        return Dataset(variables=self._variables, metadata=self._metadata)
+        return Dataset(
+            variables=self._variables,
+            metadata=self._metadata,
+            header_variables=self._header_variables or None,
+        )
 
     def __repr__(self) -> str:
         """Return a string representation of the builder."""
         dim_names = [d.name for d in self._dimensions]
         coord_names = [c.name for c in self._coordinates]
         var_names = [v.name for v in self._variables]
+        header_names = [v.name for v in self._header_variables]
         return (
             f"MDIODatasetBuilder("
             f"name={self._metadata.name!r}, "
             f"state={self._state.name}, "
             f"dimensions={dim_names}, "
             f"coordinates={coord_names}, "
-            f"variables={var_names})"
+            f"variables={var_names}, "
+            f"header_variables={header_names})"
         )
 
     def _repr_html_(self) -> str:
