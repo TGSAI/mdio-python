@@ -150,8 +150,8 @@ def _build_header_data_arrays(
     """Build the data arrays for the dataset's header variables.
 
     Header variables are metadata-only: their content lives in their
-    attributes, so the backing arrays are empty placeholders. No chunk-grid or
-    compressor encoding is emitted for them.
+    attributes, so the backing arrays are constant placeholders. No
+    chunk-grid or compressor encoding is emitted for them.
     """
     header_arrays: dict[str, xr_DataArray] = {}
     for header in mdio_ds.header_variables or []:
@@ -160,7 +160,12 @@ def _build_header_data_arrays(
             raise ValueError(err)
         shape = _get_header_zarr_shape(header, all_named_dims)
         dtype = to_numpy_dtype(header.data_type)
-        data = dask_array.full(shape=shape, dtype=dtype, chunks=shape, fill_value=None)
+        # A None fill_value here would persist garbage: dask casts None to the
+        # 'None' string for U/S dtypes, and V240 chunks evaluate to an
+        # uncallable curry that crashes to_zarr. Use the same typed fill
+        # values the variable pass uses.
+        fill_value = _get_fill_value(header.data_type)
+        data = dask_array.full(shape=shape, dtype=dtype, chunks=shape, fill_value=fill_value)
 
         header_array = xr_DataArray(data, dims=tuple(header.dimensions))
         if header.metadata is not None and header.metadata.attributes is not None:

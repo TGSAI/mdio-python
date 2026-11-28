@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from mdio import to_mdio
+from mdio.api.io import open_mdio
 from mdio.builder.dataset_builder import MDIODatasetBuilder
 from mdio.builder.schemas.dimension import NamedDimension
 from mdio.builder.schemas.dtype import ScalarType
@@ -14,6 +19,9 @@ from mdio.builder.schemas.v1.dataset import DatasetMetadata
 from mdio.builder.schemas.v1.variable import HeaderVariable
 from mdio.builder.schemas.v1.variable import Variable
 from mdio.builder.xarray_builder import to_xarray_dataset
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 METADATA = {"name": "campos_3d", "apiVersion": "1.0.0", "createdOn": "2024-01-01T00:00:00+00:00"}
 
@@ -149,6 +157,104 @@ def test_empty_header_variables_list_is_accepted() -> None:
     assert dumped["headerVariables"] == []
 
 
+def test_model_dump_by_alias_has_no_null_sentinels_for_header_fields() -> None:
+    """Unset optional header fields serialize as absent keys, never null.
+
+    The strict C++ creation-JSON schema has no null branches for the root
+    ``headerVariables`` property or for the entries' ``longName``/``metadata``
+    properties, so a default ``model_dump(by_alias=True)`` must be directly
+    consumable by it.
+    """
+    dataset = (
+        MDIODatasetBuilder("test_dataset")
+        .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
+        .add_header_variable("rich", data_type="U16", long_name="Rich header", attributes={})
+        .add_header_variable("bare", data_type="U8")
+        .build()
+    )
+
+    dumped = dataset.model_dump(by_alias=True)
+
+    assert "headerVariables" in dumped
+    rich, bare = dumped["headerVariables"]
+    assert rich["longName"] == "Rich header"
+    # Empty attributes are a valid metadata object, not a null sentinel
+    assert rich["metadata"] == {"attributes": {}}
+    assert "longName" not in bare
+    assert "metadata" not in bare
+
+
+def test_model_dump_omits_root_header_variables_key_by_default() -> None:
+    """A dataset without headers omits the root key by default, without exclude_none."""
+    dataset = (
+        MDIODatasetBuilder("test_dataset")
+        .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
+        .build()
+    )
+
+    assert "headerVariables" not in dataset.model_dump(by_alias=True)
+    assert "headerVariables" not in json.loads(dataset.model_dump_json(by_alias=True))
+
+
+def test_model_dump_json_has_no_null_sentinels_for_header_fields() -> None:
+    """The JSON string dump agrees with the dict dump on absent-never-null."""
+    dataset = (
+        MDIODatasetBuilder("test_dataset")
+        .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
+        .add_header_variable("bare", data_type="U8")
+        .build()
+    )
+
+    entry = json.loads(dataset.model_dump_json(by_alias=True))["headerVariables"][0]
+
+    assert "longName" not in entry
+    assert "metadata" not in entry
+
+
+def test_model_dump_null_sentinel_removal_spares_pre_existing_variable_fields() -> None:
+    """Only the newly introduced fields change; Variable serialization is untouched."""
+    dataset = (
+        MDIODatasetBuilder("test_dataset")
+        .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
+        .add_header_variable("bare", data_type="U8")
+        .build()
+    )
+
+    variable_entry = dataset.model_dump(by_alias=True)["variables"][0]
+
+    # Pre-existing Variable fields keep emitting their historical nulls
+    assert variable_entry["compressor"] is None
+    assert variable_entry["longName"] is None
+    assert variable_entry["coordinates"] is None
+    assert variable_entry["metadata"] is None
+
+
+def test_model_dump_round_trips_without_null_sentinels() -> None:
+    """The default by_alias dump validates back into an identical Dataset."""
+    dataset = (
+        MDIODatasetBuilder("test_dataset")
+        .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
+        .add_header_variable("rich", data_type="U16", long_name="Rich header", attributes={"k": "v"})
+        .add_header_variable("bare", data_type="U8")
+        .build()
+    )
+
+    reloaded = Dataset.model_validate(dataset.model_dump(by_alias=True))
+
+    assert reloaded.header_variables is not None
+    assert [h.name for h in reloaded.header_variables] == ["rich", "bare"]
+    assert reloaded.header_variables[0].long_name == "Rich header"
+    assert reloaded.header_variables[0].metadata is not None
+    assert reloaded.header_variables[0].metadata.attributes == {"k": "v"}
+    assert reloaded.header_variables[1].long_name is None
+    assert reloaded.header_variables[1].metadata is None
+
+
 # --- extra="forbid" regressions ---
 
 
@@ -244,12 +350,43 @@ def test_add_header_variable_shaped_uses_registered_dimensions() -> None:
     builder = (
         MDIODatasetBuilder("test_dataset")
         .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
         .add_header_variable("trace_header", dimensions=("inline",), data_type="U16")
     )
     dataset = builder.build()
 
     assert dataset.header_variables is not None
     assert dataset.header_variables[0].dimensions == ["inline"]
+
+
+def test_add_header_variable_shaped_without_embedded_variable_raises() -> None:
+    """A shaped header whose dimensions no variable embeds is rejected early.
+
+    The Dataset schema has no dimension registry: labels only resolve through
+    variables, so accepting the header here would defer a guaranteed failure
+    to to_xarray_dataset.
+    """
+    builder = MDIODatasetBuilder("test_dataset").add_dimension("inline", 4)
+
+    with pytest.raises(
+        ValueError,
+        match=r"Shaped header variable 'trace_header' references dimension\(s\) \['inline'\] that no variable embeds",
+    ):
+        builder.add_header_variable("trace_header", dimensions=("inline",), data_type="U16")
+
+
+def test_add_variable_name_collision_with_header_raises() -> None:
+    """A variable name colliding with an existing header variable is rejected.
+
+    This is the symmetric half of the guard in add_header_variable: without
+    it, header-then-variable collisions slip through the builder and only
+    fail late in to_xarray_dataset.
+    """
+    builder = MDIODatasetBuilder("test_dataset").add_header_variable("data", data_type="U1")
+    builder = builder.add_dimension("inline", 4)
+
+    with pytest.raises(ValueError, match="collides with an existing header variable"):
+        builder.add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
 
 
 def test_add_header_variable_unregistered_dimension_label_raises() -> None:
@@ -358,6 +495,52 @@ def test_to_xarray_dataset_v240_header_is_void_dtype() -> None:
     xr_ds = to_xarray_dataset(dataset)
 
     assert xr_ds["raw_trace_header"].dtype == np.dtype("V240")
+
+
+def test_to_zarr_header_round_trip_has_no_curry_and_no_none_strings(tmp_path: Path) -> None:
+    """Writing U/S/V240 headers to disk yields typed placeholders, not 'None'.
+
+    Regression test: the header pass used to create its placeholders with
+    ``fill_value=None``. For U/S dtypes, numpy casts None to the literal
+    ``'None'`` string, which then persisted in the Zarr store; for V240, dask
+    never materialized an array at all (a curry object that crashed to_zarr
+    with ``AttributeError: 'curry' object has no attribute 'size'``).
+    """
+    dataset = (
+        MDIODatasetBuilder("test_dataset")
+        .add_dimension("inline", 4)
+        .add_variable("data", dimensions=("inline",), data_type=ScalarType.FLOAT32)
+        .add_header_variable(
+            "u_header",
+            dimensions=("inline",),
+            long_name="Textual header",
+            data_type="U8",
+            attributes={"encoding": "ascii"},
+        )
+        .add_header_variable("s_header", dimensions=("inline",), data_type="S8")
+        .add_header_variable("v_header", dimensions=("inline",), data_type=ScalarType.BYTES240)
+        .build()
+    )
+
+    xr_ds = to_xarray_dataset(dataset)
+    output_path = f"{tmp_path}/header_round_trip.zarr"
+    to_mdio(xr_ds, output_path=output_path, mode="w-", compute=True)
+
+    reopened = open_mdio(output_path)
+
+    # Dtypes survive: void for the raw header
+    assert reopened["v_header"].dtype == np.dtype("V240")
+    assert reopened["u_header"].dtype == np.dtype("<U8")
+    assert reopened["s_header"].dtype == np.dtype("S8")
+
+    # Contents are the typed fill values, never the 'None' string
+    np.testing.assert_array_equal(reopened["u_header"].values, np.array(["", "", "", ""], dtype="<U8"))
+    np.testing.assert_array_equal(reopened["s_header"].values, np.array([b"", b"", b"", b""], dtype="S8"))
+    assert reopened["v_header"].values.tobytes() == b"\x00" * (4 * 240)
+
+    # Metadata still lives in the attributes after the round trip
+    assert reopened["u_header"].attrs["encoding"] == "ascii"
+    assert reopened["u_header"].attrs["long_name"] == "Textual header"
 
 
 def test_to_xarray_dataset_without_headers_unchanged() -> None:

@@ -64,7 +64,9 @@ class MDIODatasetBuilder:
     2. Can optionally add coordinates via add_coordinate()
     3. Must add variables via add_variable()
     4. Can optionally add metadata-only header variables via add_header_variable()
-       (allowed at any point; scalar headers need no dimensions)
+       (allowed at any point; scalar headers need no dimensions, shaped headers
+       additionally require each referenced dimension to be embedded by a
+       variable added beforehand)
     5. Must call build() to create the dataset.
     """
 
@@ -256,6 +258,7 @@ class MDIODatasetBuilder:
                         If 'name' is not a non-empty string.
                         If 'dimensions' is not a non-empty list.
                         If the variable is already defined.
+                        If the name collides with an existing header variable.
                         If any referenced dimension is not already defined.
                         If any referenced coordinate is not already defined.
 
@@ -276,6 +279,12 @@ class MDIODatasetBuilder:
         old_var = next((e for e in self._variables if e.name == name), None)
         if old_var is not None:
             msg = "Adding variable with the same name twice is not allowed"
+            raise ValueError(msg)
+
+        # Validate that the name does not collide with an existing header
+        # variable either (the symmetric check lives in add_header_variable)
+        if next((e for e in self._header_variables if e.name == name), None) is not None:
+            msg = f"Adding variable with the name {name!r} is not allowed: it collides with an existing header variable"
             raise ValueError(msg)
 
         # Validate that all referenced dimensions are already defined
@@ -331,6 +340,11 @@ class MDIODatasetBuilder:
         `dimensions` tuple does not require any prior `add_dimension` call.
         Their content lives in `attributes`, not in array data.
 
+        Shaped headers (non-empty `dimensions`) additionally require every
+        referenced dimension to be embedded by at least one variable added
+        beforehand: the Dataset schema has no dimension registry, so labels
+        only resolve through variables.
+
         Args:
             name: Name of the header variable.
             long_name: Optional fully descriptive name for the header variable.
@@ -346,6 +360,8 @@ class MDIODatasetBuilder:
                         If the name collides with an existing variable or
                         header variable.
                         If any referenced dimension is not already defined.
+                        If a shaped header references a dimension that no
+                        variable embeds.
 
         Returns:
             self: Returns self for method chaining.
@@ -368,6 +384,22 @@ class MDIODatasetBuilder:
             nd = _get_named_dimension(self._dimensions, dim_name)
             if nd is None:
                 msg = f"Pre-existing dimension named {dim_name!r} is not found"
+                raise ValueError(msg)
+
+        # The Dataset schema has no dimension registry: dimensions only travel
+        # embedded in variables. A shaped header whose dimensions no variable
+        # embeds would build fine but fail later when the placeholder arrays
+        # cannot resolve the labels. Reject it here with an actionable error.
+        if dimensions:
+            embedded_dims = {dim.name for v in self._variables for dim in v.dimensions}
+            orphan_dims = [dim_name for dim_name in dimensions if dim_name not in embedded_dims]
+            if orphan_dims:
+                msg = (
+                    f"Shaped header variable {name!r} references dimension(s) {orphan_dims!r} "
+                    f"that no variable embeds. Dimensions only travel inside variables in the "
+                    f"Dataset schema, so add a variable that uses each dimension before adding "
+                    f"a shaped header, or use a scalar header (dimensions=())."
+                )
                 raise ValueError(msg)
 
         header_metadata = None if attributes is None else HeaderVariableMetadata(attributes=attributes)

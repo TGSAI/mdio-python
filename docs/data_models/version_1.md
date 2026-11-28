@@ -54,6 +54,29 @@
 
 :::
 
+:::{dropdown} Header Variable
+:open:
+
+```{eval-rst}
+.. autopydantic_model:: mdio.builder.schemas.v1.variable.HeaderVariable
+    :inherited-members: BaseModel
+
+.. autopydantic_model:: mdio.builder.schemas.v1.variable.HeaderVariableMetadata
+    :inherited-members: BaseModel
+```
+
+Header variables are metadata-only: their content lives in their
+``attributes``, not in array data. When serialized to a creation JSON
+(``model_dump(by_alias=True)``), the optional fields of the headerVariables
+extension never emit ``null`` sentinels: an unset ``longName`` or
+``metadata`` is omitted entirely, and a dataset without header variables
+omits the root ``headerVariables`` key. This keeps the output directly
+consumable by consumers whose strict schemas have no null branches for
+these fields. Optional fields of the pre-existing ``variables`` entries
+keep their historical serialization (including ``null``).
+
+:::
+
 :::{dropdown} Units
 
 ```{eval-rst}

@@ -4,6 +4,8 @@ from typing import Any
 
 from pydantic import AwareDatetime
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
 
 from mdio.builder.schemas.base import BaseDataset
 from mdio.builder.schemas.core import CamelCaseStrictModel
@@ -49,3 +51,17 @@ class Dataset(BaseDataset):
     header_variables: list[HeaderVariable] | None = Field(
         default=None, description="Metadata-only header variables of the MDIO dataset."
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize_without_null_header_variables(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Omit ``headerVariables`` instead of emitting a null sentinel.
+
+        The strict C++ creation-JSON schema types the root ``headerVariables``
+        property as an array with no null branch, so a dataset without header
+        variables must serialize without the key. Serialization of the
+        pre-existing ``variables`` and ``metadata`` fields is untouched.
+        """
+        dump = handler(self)
+        if self.header_variables is None:
+            dump.pop("headerVariables", None)
+        return dump

@@ -20,6 +20,8 @@ from typing import Any
 from typing import Literal
 
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
 
 from mdio.builder.schemas.base import NamedArray
 from mdio.builder.schemas.chunk_grid import RectilinearChunkGrid
@@ -77,6 +79,19 @@ class HeaderVariableMetadata(CamelCaseStrictModel):
 
     attributes: dict[str, Any] | None = Field(default=None, description="User attributes as key/value pairs.")
 
+    @model_serializer(mode="wrap")
+    def _serialize_without_null_sentinels(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Omit optional keys instead of emitting null sentinels.
+
+        The strict C++ creation-JSON schema accepts only a real object for
+        this model, so an absent value must serialize as a missing key, never
+        as ``null``.
+        """
+        dump = handler(self)
+        if self.attributes is None:
+            dump.pop("attributes", None)
+        return dump
+
 
 class HeaderVariable(CamelCaseStrictModel):
     """A metadata-only variable whose content lives in attributes."""
@@ -88,3 +103,19 @@ class HeaderVariable(CamelCaseStrictModel):
     )
     dimensions: list[str] = Field(..., description="Dimension labels; empty for a scalar header.")
     metadata: HeaderVariableMetadata | None = Field(default=None, description="Header variable metadata.")
+
+    @model_serializer(mode="wrap")
+    def _serialize_without_null_sentinels(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Omit optional keys instead of emitting null sentinels.
+
+        The strict C++ creation-JSON schema has no null branches for the
+        ``longName`` and ``metadata`` properties, so unset values must
+        serialize as missing keys, never as ``null``. Required fields
+        (``name``, ``dataType``, ``dimensions``) always serialize.
+        """
+        dump = handler(self)
+        if self.long_name is None:
+            dump.pop("longName", None)
+        if self.metadata is None:
+            dump.pop("metadata", None)
+        return dump
