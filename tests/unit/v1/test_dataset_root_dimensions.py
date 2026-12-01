@@ -141,9 +141,9 @@ def test_unknown_key_inside_root_dimension_rejected() -> None:
         Dataset.model_validate(creation_json)
 
     errors = exc_info.value.errors()
-    assert any(
-        error["type"] == "extra_forbidden" and error["loc"][-1] == "units" for error in errors
-    ), f"expected extra_forbidden at 'units', got: {errors}"
+    assert any(error["type"] == "extra_forbidden" and error["loc"][-1] == "units" for error in errors), (
+        f"expected extra_forbidden at 'units', got: {errors}"
+    )
 
 
 # --- NamedDimension model contract ---

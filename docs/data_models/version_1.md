@@ -75,6 +75,13 @@ consumable by consumers whose strict schemas have no null branches for
 these fields. Optional fields of the pre-existing ``variables`` entries
 keep their historical serialization (including ``null``).
 
+Shaped headers resolve their dimension labels against the optional root
+``dimensions`` catalog (``list[NamedDimension]``) merged with the
+dimensions variables embed. The builder emits the root catalog only for
+standalone declarations: labels a shaped header references that no
+variable embeds. Like ``headerVariables``, an unset root ``dimensions``
+is omitted from serialization rather than emitted as ``null``.
+
 :::
 
 :::{dropdown} Units

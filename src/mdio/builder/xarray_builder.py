@@ -35,10 +35,11 @@ def _import_numcodecs_zfpy() -> "type[numcodecs.ZFPY]":
 
 
 def _get_all_named_dimensions(dataset: Dataset) -> dict[str, NamedDimension]:
-    """Get all NamedDimensions from the dataset variables.
+    """Get all NamedDimensions from the dataset root catalog and variables.
 
-    This function returns a dictionary of NamedDimensions, but if some dimensions
-    are not resolvable, they will not be included in the result.
+    This function returns a dictionary of NamedDimensions, merging the root
+    ``dimensions`` catalog with the dimensions embedded by variables. A name
+    declared with different sizes in the two sources is a conflict and raises.
 
     Args:
         dataset: The MDIO Dataset to extract NamedDimensions from.
@@ -54,12 +55,25 @@ def _get_all_named_dimensions(dataset: Dataset) -> dict[str, NamedDimension]:
 
     Returns:
         A dictionary mapping dimension names to NamedDimension instances.
+
+    Raises:
+        ValueError: If the root catalog and a variable embed the same dimension
+            name with conflicting sizes.
     """
     all_named_dims: dict[str, NamedDimension] = {}
+    for dim in dataset.dimensions or []:
+        all_named_dims[dim.name] = dim
     for v in dataset.variables:
         if v.dimensions is not None:
             for d in v.dimensions:
                 if isinstance(d, NamedDimension):
+                    existing = all_named_dims.get(d.name)
+                    if existing is not None and existing.size != d.size:
+                        msg = (
+                            f"Dimension {d.name!r} has conflicting sizes: root catalog "
+                            f"declares {existing.size}, variable {v.name!r} embeds {d.size}"
+                        )
+                        raise ValueError(msg)
                     all_named_dims[d.name] = d
                 else:
                     pass

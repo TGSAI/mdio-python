@@ -65,8 +65,7 @@ class MDIODatasetBuilder:
     3. Must add variables via add_variable()
     4. Can optionally add metadata-only header variables via add_header_variable()
        (allowed at any point; scalar headers need no dimensions, shaped headers
-       additionally require each referenced dimension to be embedded by a
-       variable added beforehand)
+       reference dimensions registered via add_dimension)
     5. Must call build() to create the dataset.
     """
 
@@ -101,7 +100,8 @@ class MDIODatasetBuilder:
 
         Raises:
             ValueError: If 'name' is not a non-empty string.
-                        if the dimension is already defined.
+                        If 'size' is not a positive integer.
+                        If the dimension is already defined with a conflicting size.
 
         Returns:
             self: Returns self for method chaining
@@ -109,12 +109,22 @@ class MDIODatasetBuilder:
         if not name:
             msg = "'name' must be a non-empty string"
             raise ValueError(msg)
-
-        # Validate that the dimension is not already defined
-        old_var = next((e for e in self._dimensions if e.name == name), None)
-        if old_var is not None:
-            msg = "Adding dimension with the same name twice is not allowed"
+        # bool is an int subclass in Python, but True/False are not valid sizes
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            msg = f"'size' must be a positive integer, got {size!r}"
             raise ValueError(msg)
+
+        # Re-adding the same name with the same size merges as a no-op; a
+        # different size for the same name is a conflicting declaration.
+        old_dim = next((e for e in self._dimensions if e.name == name), None)
+        if old_dim is not None:
+            if old_dim.size != size:
+                msg = (
+                    f"Dimension {name!r} is already defined with size {old_dim.size}; "
+                    f"conflicting size {size} is not allowed"
+                )
+                raise ValueError(msg)
+            return self
 
         dim = NamedDimension(name=name, size=size)
         self._dimensions.append(dim)
@@ -340,10 +350,9 @@ class MDIODatasetBuilder:
         `dimensions` tuple does not require any prior `add_dimension` call.
         Their content lives in `attributes`, not in array data.
 
-        Shaped headers (non-empty `dimensions`) additionally require every
-        referenced dimension to be embedded by at least one variable added
-        beforehand: the Dataset schema has no dimension registry, so labels
-        only resolve through variables.
+        Shaped headers (non-empty `dimensions`) must reference dimensions
+        registered via `add_dimension`: the root dimensions catalog built from
+        that registry carries their standalone declarations.
 
         Args:
             name: Name of the header variable.
@@ -360,8 +369,6 @@ class MDIODatasetBuilder:
                         If the name collides with an existing variable or
                         header variable.
                         If any referenced dimension is not already defined.
-                        If a shaped header references a dimension that no
-                        variable embeds.
 
         Returns:
             self: Returns self for method chaining.
@@ -379,27 +386,11 @@ class MDIODatasetBuilder:
             raise ValueError(msg)
 
         # Scalar headers (empty dimensions) skip dimension validation entirely;
-        # shaped headers must reference registered dimensions.
+        # shaped headers must reference dimensions registered via add_dimension.
         for dim_name in dimensions:
             nd = _get_named_dimension(self._dimensions, dim_name)
             if nd is None:
                 msg = f"Pre-existing dimension named {dim_name!r} is not found"
-                raise ValueError(msg)
-
-        # The Dataset schema has no dimension registry: dimensions only travel
-        # embedded in variables. A shaped header whose dimensions no variable
-        # embeds would build fine but fail later when the placeholder arrays
-        # cannot resolve the labels. Reject it here with an actionable error.
-        if dimensions:
-            embedded_dims = {dim.name for v in self._variables for dim in v.dimensions}
-            orphan_dims = [dim_name for dim_name in dimensions if dim_name not in embedded_dims]
-            if orphan_dims:
-                msg = (
-                    f"Shaped header variable {name!r} references dimension(s) {orphan_dims!r} "
-                    f"that no variable embeds. Dimensions only travel inside variables in the "
-                    f"Dataset schema, so add a variable that uses each dimension before adding "
-                    f"a shaped header, or use a scalar header (dimensions=())."
-                )
                 raise ValueError(msg)
 
         header_metadata = None if attributes is None else HeaderVariableMetadata(attributes=attributes)
@@ -414,6 +405,35 @@ class MDIODatasetBuilder:
 
         self._state = _BuilderState.HAS_VARIABLES
         return self
+
+    def _build_root_dimensions(self) -> list[NamedDimension] | None:
+        """Assemble the root dimensions catalog for build().
+
+        Only standalone declarations are emitted: dimensions a shaped header
+        references that no variable embeds as a NamedDimension. Dimensions
+        anchored by variables stay inside the variables and are not duplicated
+        into the root; identical declarations merge by registry construction.
+        """
+        if not self._header_variables:
+            return None
+
+        header_labels = {label for header in self._header_variables for label in header.dimensions}
+        anchored = {
+            dim.name for variable in self._variables for dim in variable.dimensions if isinstance(dim, NamedDimension)
+        }
+
+        standalone: list[NamedDimension] = []
+        for dim in self._dimensions:
+            if dim.name in anchored or dim.name not in header_labels:
+                continue
+            standalone.append(dim)
+
+        unregistered = header_labels - anchored - {dim.name for dim in self._dimensions}
+        if unregistered:
+            msg = f"Pre-existing dimension named {sorted(unregistered)[0]!r} is not found"
+            raise ValueError(msg)
+
+        return standalone or None
 
     def build(self) -> Dataset:
         """Build the final dataset.
@@ -437,6 +457,7 @@ class MDIODatasetBuilder:
             variables=self._variables,
             metadata=self._metadata,
             header_variables=self._header_variables or None,
+            dimensions=self._build_root_dimensions(),
         )
 
     def __repr__(self) -> str:
