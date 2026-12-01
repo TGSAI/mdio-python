@@ -359,20 +359,22 @@ def test_add_header_variable_shaped_uses_registered_dimensions() -> None:
     assert dataset.header_variables[0].dimensions == ["inline"]
 
 
-def test_add_header_variable_shaped_without_embedded_variable_raises() -> None:
-    """A shaped header whose dimensions no variable embeds is rejected early.
+def test_add_header_variable_shaped_without_embedded_variable_accepted() -> None:
+    """A shaped header whose dimensions are registered is accepted without variables.
 
-    The Dataset schema has no dimension registry: labels only resolve through
-    variables, so accepting the header here would defer a guaranteed failure
-    to to_xarray_dataset.
+    Previously labels only resolved through variable-embedded dimensions and
+    this shape was rejected; the root dimensions catalog (fed by
+    add_dimension) now carries standalone declarations, so the builder
+    accepts it and build() emits the root catalog.
     """
     builder = MDIODatasetBuilder("test_dataset").add_dimension("inline", 4)
+    builder.add_header_variable("trace_header", dimensions=("inline",), data_type="U16")
 
-    with pytest.raises(
-        ValueError,
-        match=r"Shaped header variable 'trace_header' references dimension\(s\) \['inline'\] that no variable embeds",
-    ):
-        builder.add_header_variable("trace_header", dimensions=("inline",), data_type="U16")
+    dataset = builder.build()
+
+    assert dataset.header_variables is not None
+    assert dataset.header_variables[0].dimensions == ["inline"]
+    assert dataset.dimensions == [NamedDimension(name="inline", size=4)]
 
 
 def test_add_variable_name_collision_with_header_raises() -> None:
