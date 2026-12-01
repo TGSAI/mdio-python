@@ -80,7 +80,12 @@ Shaped headers resolve their dimension labels against the optional root
 dimensions variables embed. The builder emits the root catalog only for
 standalone declarations: labels a shaped header references that no
 variable embeds. Like ``headerVariables``, an unset root ``dimensions``
-is omitted from serialization rather than emitted as ``null``.
+is omitted from serialization rather than emitted as ``null``. The
+builder's registry rejects a re-declared label with a conflicting size
+and enforces positive-integer sizes (booleans included) with
+``ValueError``; the raw pydantic model is laxer, coercing ``"4"``,
+``8.0`` and ``true`` to an integer size while ``false`` fails the
+positive bound — serialized documents always carry normalized integers.
 
 :::
 
