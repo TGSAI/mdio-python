@@ -356,6 +356,24 @@ def test_to_xarray_dataset_unresolvable_label_with_root_catalog_still_raises() -
         to_xarray_dataset(dataset)
 
 
+def test_to_xarray_dataset_duplicate_root_dimension_conflict_raises() -> None:
+    """Two root declarations of one name with different sizes conflict on conversion.
+
+    Direct Dataset construction allows duplicate entries in the root catalog;
+    the conversion must fail first instead of silently keeping the last one.
+    No store is opened (supported conversion before write).
+    """
+    dataset = Dataset(
+        variables=[],
+        metadata=make_metadata(),
+        header_variables=[HeaderVariable(name="trace_header", data_type="U16", dimensions=["inline"])],
+        dimensions=[NamedDimension(name="inline", size=4), NamedDimension(name="inline", size=8)],
+    )
+
+    with pytest.raises(ValueError, match="conflicting sizes"):
+        to_xarray_dataset(dataset)
+
+
 # --- Real-store round trips ---
 
 

@@ -62,6 +62,13 @@ def _get_all_named_dimensions(dataset: Dataset) -> dict[str, NamedDimension]:
     """
     all_named_dims: dict[str, NamedDimension] = {}
     for dim in dataset.dimensions or []:
+        existing = all_named_dims.get(dim.name)
+        if existing is not None and existing.size != dim.size:
+            msg = (
+                f"Dimension {dim.name!r} has conflicting sizes: root catalog "
+                f"declares {existing.size} and {dim.size} for the same name"
+            )
+            raise ValueError(msg)
         all_named_dims[dim.name] = dim
     for v in dataset.variables:
         if v.dimensions is not None:
