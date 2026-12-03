@@ -26,14 +26,10 @@ def test_add_dimension() -> None:
     validate_builder(builder, _BuilderState.HAS_DIMENSIONS, n_dims=1, n_coords=0, n_var=0)
     assert _get_named_dimension(builder._dimensions, "x", 100) is not None
 
-    # Validate that we can't add a dimension with the same name twice
+    # Re-adding with the same name and a conflicting size is rejected;
+    # identical re-adds (same name and size) merge as a no-op instead.
     with pytest.raises(
         ValueError,
-        match="Adding dimension with the same name twice is not allowed",
+        match="conflicting size",
     ):
-        builder.add_dimension("x", 200)
-
-    # Adding dimension with the same name twice
-    msg = "Adding dimension with the same name twice is not allowed"
-    with pytest.raises(ValueError, match=msg):
         builder.add_dimension("x", 200)

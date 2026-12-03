@@ -20,6 +20,7 @@ from mdio.builder.schemas.dtype import StructuredType
 from mdio.builder.schemas.dtype import is_fixed_string
 from mdio.builder.schemas.v1.dataset import Dataset
 from mdio.builder.schemas.v1.variable import Coordinate
+from mdio.builder.schemas.v1.variable import HeaderVariable
 from mdio.builder.schemas.v1.variable import Variable
 from mdio.constants import ZarrFormat
 from mdio.constants import fill_value_map
@@ -34,10 +35,11 @@ def _import_numcodecs_zfpy() -> "type[numcodecs.ZFPY]":
 
 
 def _get_all_named_dimensions(dataset: Dataset) -> dict[str, NamedDimension]:
-    """Get all NamedDimensions from the dataset variables.
+    """Get all NamedDimensions from the dataset root catalog and variables.
 
-    This function returns a dictionary of NamedDimensions, but if some dimensions
-    are not resolvable, they will not be included in the result.
+    This function returns a dictionary of NamedDimensions, merging the root
+    ``dimensions`` catalog with the dimensions embedded by variables. A name
+    declared with different sizes in the two sources is a conflict and raises.
 
     Args:
         dataset: The MDIO Dataset to extract NamedDimensions from.
@@ -53,12 +55,32 @@ def _get_all_named_dimensions(dataset: Dataset) -> dict[str, NamedDimension]:
 
     Returns:
         A dictionary mapping dimension names to NamedDimension instances.
+
+    Raises:
+        ValueError: If the root catalog and a variable embed the same dimension
+            name with conflicting sizes.
     """
     all_named_dims: dict[str, NamedDimension] = {}
+    for dim in dataset.dimensions or []:
+        existing = all_named_dims.get(dim.name)
+        if existing is not None and existing.size != dim.size:
+            msg = (
+                f"Dimension {dim.name!r} has conflicting sizes: root catalog "
+                f"declares {existing.size} and {dim.size} for the same name"
+            )
+            raise ValueError(msg)
+        all_named_dims[dim.name] = dim
     for v in dataset.variables:
         if v.dimensions is not None:
             for d in v.dimensions:
                 if isinstance(d, NamedDimension):
+                    existing = all_named_dims.get(d.name)
+                    if existing is not None and existing.size != d.size:
+                        msg = (
+                            f"Dimension {d.name!r} has conflicting sizes: root catalog "
+                            f"declares {existing.size}, variable {v.name!r} embeds {d.size}"
+                        )
+                        raise ValueError(msg)
                     all_named_dims[d.name] = d
                 else:
                     pass
@@ -122,6 +144,57 @@ def _get_zarr_chunks(var: Variable, all_named_dims: dict[str, NamedDimension]) -
         return var.metadata.chunk_grid.configuration.chunk_shape
     # Default to full shape if no chunk grid is defined
     return _get_zarr_shape(var, all_named_dims=all_named_dims)
+
+
+def _get_header_zarr_shape(header: HeaderVariable, all_named_dims: dict[str, NamedDimension]) -> tuple[int, ...]:
+    """Get the shape of a header variable for Zarr storage.
+
+    Header variables always carry their dimensions as string labels; resolve
+    them against the dataset's registered dimensions. A scalar header has no
+    dimensions and gets a rank-0 shape.
+    """
+    shape: list[int] = []
+    for dim in header.dimensions:
+        named_dim = all_named_dims.get(dim)
+        if named_dim is None:
+            err = f"Dimension named '{dim}' can't be resolved to a NamedDimension."
+            raise ValueError(err)
+        shape.append(named_dim.size)
+    return tuple(shape)
+
+
+def _build_header_data_arrays(
+    mdio_ds: Dataset,
+    all_named_dims: dict[str, NamedDimension],
+    data_arrays: dict[str, xr_DataArray],
+) -> dict[str, xr_DataArray]:
+    """Build the data arrays for the dataset's header variables.
+
+    Header variables are metadata-only: their content lives in their
+    attributes, so the backing arrays are constant placeholders. No
+    chunk-grid or compressor encoding is emitted for them.
+    """
+    header_arrays: dict[str, xr_DataArray] = {}
+    for header in mdio_ds.header_variables or []:
+        if header.name in data_arrays or header.name in header_arrays:
+            err = f"Header variable named '{header.name}' collides with an existing variable or header variable."
+            raise ValueError(err)
+        shape = _get_header_zarr_shape(header, all_named_dims)
+        dtype = to_numpy_dtype(header.data_type)
+        # A None fill_value here would persist garbage: dask casts None to the
+        # 'None' string for U/S dtypes, and V240 chunks evaluate to an
+        # uncallable curry that crashes to_zarr. Use the same typed fill
+        # values the variable pass uses.
+        fill_value = _get_fill_value(header.data_type)
+        data = dask_array.full(shape=shape, dtype=dtype, chunks=shape, fill_value=fill_value)
+
+        header_array = xr_DataArray(data, dims=tuple(header.dimensions))
+        if header.metadata is not None and header.metadata.attributes is not None:
+            header_array.attrs.update(header.metadata.attributes)
+        if header.long_name:
+            header_array.attrs["long_name"] = header.long_name
+        header_arrays[header.name] = header_array
+    return header_arrays
 
 
 def _compressor_to_encoding(
@@ -260,6 +333,10 @@ def to_xarray_dataset(mdio_ds: Dataset) -> xr_Dataset:  # noqa: PLR0912
             # NOTE: here is a gotcha: assign_coords() does not update in-place,
             # but returns an updated instance!
             data_arrays[v.name] = da.assign_coords(non_dim_coords_dict)
+
+    # Header variables pass: metadata-only arrays whose content lives in their
+    # attributes. No chunk-grid or compressor encoding is emitted for them.
+    data_arrays.update(_build_header_data_arrays(mdio_ds, all_named_dims, data_arrays))
 
     # Now let's create a dataset with all data arrays
     xr_ds = xr_Dataset(data_arrays)
