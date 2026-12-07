@@ -30,6 +30,12 @@ def _chunk_shape(variable) -> tuple[int, ...]:  # noqa: ANN001
     return tuple(variable.metadata.chunk_grid.configuration.chunk_shape)
 
 
+def _shard_shape(variable) -> tuple[int, ...] | None:  # noqa: ANN001
+    """Return the configured shard shape of a built Variable, or ``None`` when disabled."""
+    shard_shape = variable.metadata.chunk_grid.configuration.shard_shape
+    return None if shard_shape is None else tuple(shard_shape)
+
+
 @pytest.fixture
 def basic_schema() -> ResolvedSchema:
     """A minimal 2-spatial-dim + vertical schema with one non-dim coordinate."""
@@ -72,6 +78,37 @@ class TestBuildMdioDataset:
         """The default variable name is written to dataset attributes."""
         dataset = build_mdio_dataset(schema=basic_schema, sizes=(2, 3, 4))
         assert dataset.metadata.attributes["defaultVariableName"] == "amplitude"
+
+    def test_resolves_shards_and_keeps_headers_unsharded(self, basic_schema: ResolvedSchema) -> None:
+        """Shard ``-1`` rounds up to a whole chunk multiple and applies only to the data variable."""
+        header_dtype = to_structured_type(np.dtype([("cdp_x", "int32"), ("cdp_y", "int32")]))
+        schema = basic_schema.model_copy(update={"chunk_shape": (2, 3, 4), "shard_shape": (4, -1, -1)})
+
+        dataset = build_mdio_dataset(schema=schema, sizes=(4, 5, 10), header_dtype=header_dtype)
+        variables = _vars_by_name(dataset)
+
+        assert _chunk_shape(variables["amplitude"]) == (2, 3, 4)
+        assert _shard_shape(variables["amplitude"]) == (4, 6, 12)
+        assert _shard_shape(variables["headers"]) is None
+
+    @pytest.mark.parametrize(
+        ("shard_shape", "match"),
+        [
+            ((4, 6), "must match the rank"),
+            ((3, 6, 4), "positive integer multiple"),
+            ((4, 0, 8), "must contain positive integers"),
+        ],
+    )
+    def test_rejects_invalid_shards(
+        self,
+        basic_schema: ResolvedSchema,
+        shard_shape: tuple[int, ...],
+        match: str,
+    ) -> None:
+        """Invalid shard rank, zero, and non-multiples fail before store creation."""
+        schema = basic_schema.model_copy(update={"shard_shape": shard_shape})
+        with pytest.raises(ValueError, match=match):
+            build_mdio_dataset(schema=schema, sizes=(4, 6, 8))
 
     def test_header_dtype_adds_headers_variable(self, basic_schema: ResolvedSchema) -> None:
         """Passing a header dtype adds a ``headers`` variable over the spatial dims only."""

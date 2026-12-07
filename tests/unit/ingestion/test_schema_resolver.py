@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from mdio.builder.templates.seismic_3d_cdp import Seismic3DCdpGathersTemplate
 from mdio.builder.templates.seismic_3d_obn import Seismic3DObnReceiverGathersTemplate
 from mdio.builder.templates.seismic_3d_streamer_shot import Seismic3DStreamerShotGathersTemplate
@@ -37,6 +39,15 @@ class TestSchemaResolverNoOverrides:
         assert schema.dimensions[-1].is_calculated is False
         # Default chunk shape comes straight from the template.
         assert schema.chunk_shape == template.full_chunk_shape
+        assert schema.shard_shape is None
+
+    def test_template_shard_shape_copied_onto_schema(self) -> None:
+        """A configured template shard shape is copied onto the resolved schema."""
+        template = Seismic3DStreamerShotGathersTemplate(data_domain="time")
+        template.full_shard_shape = (16, 2, 256, 4096)
+        schema = SchemaResolver().resolve(template)
+
+        assert schema.shard_shape == (16, 2, 256, 4096)
 
     def test_obn_template_marks_shot_index_as_calculated(self) -> None:
         """The OBN template's ``shot_index`` resolves as a calculated spatial dimension."""
@@ -170,3 +181,13 @@ class TestMissingCalculatedDimensions:
         schema = self._schema()
         # 'receiver' is read from headers, not calculated, so its absence is not reported here.
         assert schema.missing_calculated_dimensions(["time"]) == ["shot_index"]
+
+    def test_rejects_invalid_chunk_and_shard_shapes(self) -> None:
+        """``ResolvedSchema`` fails fast on invalid chunk rank, zero chunks, or bad shards."""
+        dims = [DimensionSpec(name="inline", is_spatial=True), DimensionSpec(name="time", is_spatial=False)]
+        with pytest.raises(ValueError, match="chunk_shape.*has 3 dimensions, expected 2"):
+            ResolvedSchema(name="Bad", dimensions=dims, coordinates=[], chunk_shape=(4, 4, 4))
+        with pytest.raises(ValueError, match="chunk_shape.*must contain positive integers or -1"):
+            ResolvedSchema(name="Bad", dimensions=dims, coordinates=[], chunk_shape=(0, 4))
+        with pytest.raises(ValueError, match="positive integer multiple"):
+            ResolvedSchema(name="Bad", dimensions=dims, coordinates=[], chunk_shape=(4, 4), shard_shape=(6, 8))

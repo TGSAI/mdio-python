@@ -20,6 +20,7 @@ from mdio.ingestion.segy.coordinates import resolve_units
 from mdio.ingestion.segy.index_strategies import IndexStrategyRegistry
 from mdio.ingestion.segy.raw_headers import build_raw_header_variables
 from mdio.ingestion.segy.reader import read_index_headers
+from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
 from mdio.segy.file import get_segy_file_info
@@ -172,6 +173,9 @@ def segy_to_mdio(  # noqa: PLR0913
     _verify_calculated_dimensions(schema, dimensions, mdio_template.name)
 
     grid = _build_grid(dimensions, indexed_headers, segy_file_info.num_traces)
+    non_dim_coords = extract_non_dim_coords(schema, indexed_headers)
+    # Release the full header table before staging/writing so worker pools have full host RAM.
+    del indexed_headers
 
     header_dtype = build_mdio_header_type(segy_spec)
     extra_variables = build_raw_header_variables(schema)
@@ -187,7 +191,7 @@ def segy_to_mdio(  # noqa: PLR0913
     serialize_to_mdio(
         mdio_ds=mdio_ds,
         grid=grid,
-        indexed_headers=indexed_headers,
+        non_dim_coords=non_dim_coords,
         schema=schema,
         file_info=segy_file_info,
         segy_file_kwargs=segy_file_kwargs,

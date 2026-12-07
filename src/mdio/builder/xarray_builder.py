@@ -11,6 +11,7 @@ from xarray import Dataset as xr_Dataset
 from zarr.codecs import BloscCodec as zarr_BloscCodec
 from zarr.codecs.numcodecs import ZFPY as zarr_ZFPY  # noqa: N811
 
+from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.compressors import ZFP as mdio_ZFP  # noqa: N811
 from mdio.builder.schemas.compressors import Blosc as mdio_Blosc
 from mdio.builder.schemas.dimension import NamedDimension
@@ -124,6 +125,17 @@ def _get_zarr_chunks(var: Variable, all_named_dims: dict[str, NamedDimension]) -
     return _get_zarr_shape(var, all_named_dims=all_named_dims)
 
 
+def _get_zarr_shards(var: Variable) -> tuple[int, ...] | None:
+    """Get the shard (storage-object) shape for a variable, or None when it isn't sharded."""
+    if (
+        var.metadata is not None
+        and isinstance(var.metadata.chunk_grid, RegularChunkGrid)
+        and var.metadata.chunk_grid.configuration.shard_shape is not None
+    ):
+        return var.metadata.chunk_grid.configuration.shard_shape
+    return None
+
+
 def _compressor_to_encoding(
     compressor: mdio_Blosc | mdio_ZFP | None,
 ) -> dict[str, "zarr.codecs.Blosc | numcodecs.Blosc | numcodecs.ZFPY | zarr.codecs.ZFPY | None"] | None:
@@ -174,7 +186,69 @@ def _get_fill_value(
     return None
 
 
-def to_xarray_dataset(mdio_ds: Dataset) -> xr_Dataset:  # noqa: PLR0912
+def _build_data_array(v: Variable, all_named_dims: dict[str, NamedDimension]) -> xr_DataArray:
+    """Build a single lazy Xarray DataArray with Zarr encoding for a schema Variable.
+
+    Args:
+        v: Schema variable definition.
+        all_named_dims: Lookup map of resolved named dimensions.
+
+    Returns:
+        Configured Xarray DataArray with lazy Dask backing and Zarr encoding.
+
+    Raises:
+        ValueError: If the variable requests Zarr v3 sharding while Zarr v2 is configured.
+    """
+    shape = _get_zarr_shape(v, all_named_dims=all_named_dims)
+    dtype = to_numpy_dtype(v.data_type)
+    original_chunks = _get_zarr_chunks(v, all_named_dims=all_named_dims)
+    shards = _get_zarr_shards(v)
+
+    lazy_chunks = original_chunks
+    if shards is not None:
+        # Sharded: Dask blocks MUST align to shard boundaries so xarray's to_zarr safe-chunks
+        # guard accepts parallel writes without overlapping multiple Dask chunks.
+        lazy_chunks = tuple(shards)
+    elif shape != original_chunks:
+        auto_chunks = normalize_chunks("auto", shape=shape, dtype=dtype, previous_chunks=original_chunks)
+        uniform_auto = tuple(dim_chunks[0] for dim_chunks in auto_chunks)
+        lazy_chunks = tuple(max(auto, orig) for auto, orig in zip(uniform_auto, original_chunks, strict=True))
+
+    data = dask_array.full(shape=shape, dtype=dtype, chunks=lazy_chunks, fill_value=_get_fill_value(v.data_type))
+    data_array = xr_DataArray(data, dims=_get_dimension_names(v))
+
+    if v.metadata is not None:
+        metadata_dict = v.metadata.model_dump(exclude_none=True, mode="json", exclude={"chunk_grid"})
+        data_array.attrs.update(metadata_dict)
+    if v.long_name:
+        data_array.attrs["long_name"] = v.long_name
+
+    zarr_format = zarr.config.get("default_zarr_format")
+    fill_value_key = "_FillValue" if zarr_format == ZarrFormat.V2 else "fill_value"
+    fill_value = _get_fill_value(v.data_type) if v.name != "headers" else None
+    encoding: dict[str, object] = {
+        "chunks": original_chunks,
+        fill_value_key: fill_value,
+    }
+
+    if shards is not None:
+        if zarr_format == ZarrFormat.V2:
+            msg = f"Variable {v.name!r} requests Zarr v3 sharding, but the configured store format is v2."
+            raise ValueError(msg)
+        encoding["shards"] = shards
+
+    compressor_encodings = _compressor_to_encoding(v.compressor)
+    if compressor_encodings is not None:
+        encoding.update(compressor_encodings)
+
+    if zarr_format == ZarrFormat.V2:
+        encoding["chunk_key_encoding"] = {"name": "v2", "configuration": {"separator": "/"}}
+
+    data_array.encoding = encoding
+    return data_array
+
+
+def to_xarray_dataset(mdio_ds: Dataset) -> xr_Dataset:
     """Build an XArray dataset with correct dimensions and dtypes.
 
     This function constructs the underlying data structure for an XArray dataset,
@@ -191,79 +265,19 @@ def to_xarray_dataset(mdio_ds: Dataset) -> xr_Dataset:  # noqa: PLR0912
         The constructed dataset with proper MDIO structure and metadata.
     """
     all_named_dims = _get_all_named_dimensions(mdio_ds)
-
-    # First pass: Build all variables
-    data_arrays: dict[str, xr_DataArray] = {}
-    for v in mdio_ds.variables:
-        # Retrieve the array shape, data type, and original chunk sizes
-        shape = _get_zarr_shape(v, all_named_dims=all_named_dims)
-        dtype = to_numpy_dtype(v.data_type)
-        original_chunks = _get_zarr_chunks(v, all_named_dims=all_named_dims)
-
-        # For efficient lazy array creation with Dask use larger chunks to minimize the task graph size
-        # Initialize with original chunks for lazy array creation
-        lazy_chunks = original_chunks
-        if shape != original_chunks:
-            # Compute automatic chunk sizes based on heuristics, respecting original chunks where possible
-            auto_chunks = normalize_chunks("auto", shape=shape, dtype=dtype, previous_chunks=original_chunks)
-
-            # Extract the primary (uniform) chunk size for each dimension, ignoring any variable remainder chunks
-            uniform_auto = tuple(dim_chunks[0] for dim_chunks in auto_chunks)
-
-            # Ensure creation chunks are at least as large as the original chunks to avoid splitting chunks
-            lazy_chunks = tuple(max(auto, orig) for auto, orig in zip(uniform_auto, original_chunks, strict=True))
-
-        data = dask_array.full(shape=shape, dtype=dtype, chunks=lazy_chunks, fill_value=_get_fill_value(v.data_type))
-
-        # Create a DataArray for the variable. We will set coords in the second pass
-        dim_names = _get_dimension_names(v)
-        data_array = xr_DataArray(data, dims=dim_names)
-
-        # Add array attributes
-        if v.metadata is not None:
-            metadata_dict = v.metadata.model_dump(exclude_none=True, mode="json", exclude={"chunk_grid"})
-            data_array.attrs.update(metadata_dict)
-        if v.long_name:
-            data_array.attrs["long_name"] = v.long_name
-
-        zarr_format = zarr.config.get("default_zarr_format")
-        fill_value_key = "_FillValue" if zarr_format == ZarrFormat.V2 else "fill_value"
-        fill_value = _get_fill_value(v.data_type) if v.name != "headers" else None
-
-        encoding = {
-            "chunks": original_chunks,
-            fill_value_key: fill_value,
-        }
-
-        compressor_encodings = _compressor_to_encoding(v.compressor)
-
-        if compressor_encodings is not None:
-            encoding.update(compressor_encodings)
-
-        if zarr_format == ZarrFormat.V2:
-            encoding["chunk_key_encoding"] = {"name": "v2", "configuration": {"separator": "/"}}
-
-        data_array.encoding = encoding
-
-        # Let's store the data array for the second pass
-        data_arrays[v.name] = data_array
+    data_arrays = {v.name: _build_data_array(v, all_named_dims) for v in mdio_ds.variables}
 
     # Second pass: Add non-dimension coordinates to the data arrays
     for v in mdio_ds.variables:
         da = data_arrays[v.name]
         non_dim_coords_names = set(_get_coord_names(v)) - set(_get_dimension_names(v)) - {v.name}
-        # Create and populate a dictionary {coord_name: DataArray for the coordinate}
-        non_dim_coords_dict: dict[str, xr_DataArray] = {}
-        for name in non_dim_coords_names:
-            non_dim_coords_dict[name] = data_arrays[name]
+        non_dim_coords_dict = {name: data_arrays[name] for name in non_dim_coords_names}
         if non_dim_coords_dict:
             # NOTE: here is a gotcha: assign_coords() does not update in-place,
             # but returns an updated instance!
             data_arrays[v.name] = da.assign_coords(non_dim_coords_dict)
 
-    # Now let's create a dataset with all data arrays
     xr_ds = xr_Dataset(data_arrays)
-    # Attach dataset metadata
     if mdio_ds.metadata is not None:
         xr_ds.attrs["apiVersion"] = mdio_ds.metadata.api_version
         xr_ds.attrs["createdOn"] = str(mdio_ds.metadata.created_on)

@@ -9,7 +9,9 @@ from typing import Any
 
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import model_validator
 
+from mdio.builder.schemas.chunk_grid import validate_chunk_and_shard_shapes
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.templates.types import CoordinateSpec  # noqa: TC001  (pydantic needs this at runtime)
 
@@ -40,7 +42,10 @@ class ResolvedSchema(BaseModel):
         name: Name of the dataset or template.
         dimensions: Specifications for the dimensions.
         coordinates: Specifications for the coordinates.
-        chunk_shape: Chunk size for each dimension.
+        chunk_shape: Chunk (read-unit) size for each dimension.
+        shard_shape: Optional shard (storage-object/write-unit) size for each dimension. ``None``
+            means no sharding. When set, must match ``dimensions`` rank and resolve to a whole
+            multiple of ``chunk_shape`` per dimension.
         metadata: Metadata attributes.
         default_variable_name: Name of the primary data variable.
         crs: Optional coordinate reference system identifier, e.g. ``EPSG:32610``.
@@ -50,9 +55,21 @@ class ResolvedSchema(BaseModel):
     dimensions: list[DimensionSpec]
     coordinates: list[CoordinateSpec]
     chunk_shape: tuple[int, ...]
+    shard_shape: tuple[int, ...] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     default_variable_name: str = "amplitude"
     crs: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_shapes(self) -> ResolvedSchema:
+        """Fail fast on invalid chunk or shard shapes before scanning input data."""
+        validate_chunk_and_shard_shapes(
+            self.chunk_shape,
+            self.shard_shape,
+            expected_ndim=len(self.dimensions),
+            allow_placeholder=True,
+        )
+        return self
 
     def required_fields(self) -> set[str]:
         """Get names of fields required from the source to materialize this schema."""

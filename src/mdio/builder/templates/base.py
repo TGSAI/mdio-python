@@ -13,6 +13,8 @@ from mdio.builder.formatting_html import template_repr_html
 from mdio.builder.schemas import compressors
 from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.chunk_grid import RegularChunkShape
+from mdio.builder.schemas.chunk_grid import resolve_chunk_shape
+from mdio.builder.schemas.chunk_grid import validate_shape
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.schemas.dtype import StructuredType
 from mdio.builder.schemas.v1.units import AllUnitModel
@@ -47,6 +49,7 @@ class AbstractDatasetTemplate(ABC):
         self._physical_coord_names: tuple[str, ...] = ()
         self._logical_coord_names: tuple[str, ...] = ()
         self._var_chunk_shape: tuple[int, ...] = ()
+        self._var_shard_shape: tuple[int, ...] | None = None
         self.synthesize_missing_dims: tuple[str, ...] = ()
 
         self._builder: MDIODatasetBuilder | None = None
@@ -65,6 +68,7 @@ class AbstractDatasetTemplate(ABC):
             f"physical_coord_names={self._physical_coord_names}, "
             f"logical_coord_names={self._logical_coord_names}, "
             f"var_chunk_shape={self._var_chunk_shape}, "
+            f"var_shard_shape={self._var_shard_shape}, "
             f"dim_sizes={self._dim_sizes}, "
             f"units={self._units}, "
             f"crs={self.crs!r})"
@@ -312,11 +316,7 @@ class AbstractDatasetTemplate(ABC):
         if len(self._dim_sizes) != len(self._dim_names):
             return self._var_chunk_shape
 
-        # Expand -1 values to full dimension sizes
-        return tuple(
-            dim_size if chunk_size == -1 else chunk_size
-            for chunk_size, dim_size in zip(self._var_chunk_shape, self._dim_sizes, strict=False)
-        )
+        return resolve_chunk_shape(self._var_chunk_shape, self._dim_sizes)
 
     @full_chunk_shape.setter
     def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
@@ -332,6 +332,26 @@ class AbstractDatasetTemplate(ABC):
                 raise ValueError(msg)
 
         self._var_chunk_shape = shape
+
+    @property
+    def full_shard_shape(self) -> tuple[int, ...] | None:
+        """Returns the configured shard shape (may contain ``-1``), or ``None`` when disabled."""
+        return self._var_shard_shape
+
+    @full_shard_shape.setter
+    def full_shard_shape(self, shape: tuple[int, ...] | None) -> None:
+        """Sets the shard shape for the variables (``None`` disables sharding).
+
+        The shard is the Zarr v3 storage-object/write unit; it must have the same rank as the
+        chunk shape and every entry must be a positive integer or ``-1`` (full dimension rounded
+        up to a whole chunk multiple). The multiple-of-chunk-shape constraint is enforced
+        downstream at schema/build time once ``-1`` placeholders are resolved against real sizes.
+        """
+        if shape is None:
+            self._var_shard_shape = None
+            return
+        validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names), allow_placeholder=True)
+        self._var_shard_shape = shape
 
     @property
     @abstractmethod
@@ -443,7 +463,7 @@ class AbstractDatasetTemplate(ABC):
         A virtual method that can be overwritten by subclasses to add custom variables.
         Uses the class field 'builder' to add variables to the dataset.
         """
-        chunk_grid = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=self.full_chunk_shape))
+        chunk_grid = RegularChunkGrid.resolved(self._var_chunk_shape, self._var_shard_shape, self._dim_sizes)
         unit = self.get_unit_by_key(self._default_variable_name)
         self._builder.add_variable(
             name=self.default_variable_name,

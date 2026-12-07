@@ -18,11 +18,37 @@ from mdio.ingestion.schema.models import SchemaEffect
 _TRACE_DIM = "trace"
 
 
+def _reshape_axes(
+    schema: ResolvedSchema,
+    *,
+    drop_names: set[str],
+    trace_size: int | None,
+) -> tuple[list[DimensionSpec], tuple[int, ...], tuple[int, ...] | None]:
+    """Compute reshaped dimensions, chunk_shape, and optional shard_shape in one pass.
+
+    When ``trace_size`` is provided, inserts a calculated ``trace`` spatial dimension with that
+    chunk (and, if sharded, shard) extent before the non-spatial dimensions.
+    """
+    kept_spatial = [i for i, d in enumerate(schema.dimensions) if d.is_spatial and d.name not in drop_names]
+    non_spatial = [i for i, d in enumerate(schema.dimensions) if not d.is_spatial]
+
+    def _project(values: tuple[int, ...]) -> tuple[int, ...]:
+        head = [values[i] for i in kept_spatial]
+        tail = [values[i] for i in non_spatial]
+        return (*head, trace_size, *tail) if trace_size is not None else (*head, *tail)
+
+    inserted = [DimensionSpec(name=_TRACE_DIM, is_spatial=True, is_calculated=True)] if trace_size is not None else []
+    dimensions = [schema.dimensions[i] for i in kept_spatial] + inserted + [schema.dimensions[i] for i in non_spatial]
+    chunk_shape = _project(schema.chunk_shape)
+    shard_shape = _project(schema.shard_shape) if schema.shard_shape is not None else None
+    return dimensions, chunk_shape, shard_shape
+
+
 class InsertTraceDimEffect(SchemaEffect):
     """Insert a calculated trace dimension before the vertical axis.
 
     Args:
-        chunksize: Chunk size for the trace dimension.
+        chunksize: Chunk size for the trace dimension (also used as its shard extent when sharded).
     """
 
     def __init__(self, chunksize: int = 1) -> None:
@@ -30,28 +56,27 @@ class InsertTraceDimEffect(SchemaEffect):
 
     def apply(self, schema: ResolvedSchema) -> ResolvedSchema:
         """Insert the trace dimension and its chunk before the vertical dimension."""
-        spatial_dims = [dim for dim in schema.dimensions if dim.is_spatial]
-        spatial_chunks = [
-            chunk for dim, chunk in zip(schema.dimensions, schema.chunk_shape, strict=True) if dim.is_spatial
-        ]
-
-        trace_dim = DimensionSpec(name=_TRACE_DIM, is_spatial=True, is_calculated=True)
-        new_dimensions = [*spatial_dims, trace_dim]
-        new_chunk_shape = [*spatial_chunks, self.chunksize]
-
-        for dim, chunk in zip(schema.dimensions, schema.chunk_shape, strict=True):
-            if not dim.is_spatial:
-                new_dimensions.append(dim)
-                new_chunk_shape.append(chunk)
-
-        return schema.model_copy(update={"dimensions": new_dimensions, "chunk_shape": tuple(new_chunk_shape)})
+        new_dimensions, new_chunk_shape, new_shard_shape = _reshape_axes(
+            schema,
+            drop_names=set(),
+            trace_size=self.chunksize,
+        )
+        return ResolvedSchema.model_validate(
+            schema.model_copy(
+                update={
+                    "dimensions": new_dimensions,
+                    "chunk_shape": new_chunk_shape,
+                    "shard_shape": new_shard_shape,
+                }
+            ).model_dump()
+        )
 
 
 class CollapseToTraceEffect(SchemaEffect):
     """Collapse spatial dimensions into a single trace dimension.
 
     Args:
-        chunksize: Chunk size for the trace dimension.
+        chunksize: Chunk size for the trace dimension (also used as its shard extent when sharded).
         collapse_dims: Names of spatial dimensions to collapse. If None, collapses
             all spatial dimensions except the first.
     """
@@ -71,35 +96,28 @@ class CollapseToTraceEffect(SchemaEffect):
         """Collapse spatial dimensions into trace and rewrite coordinates."""
         collapse = self._resolve_collapse_dims(schema)
         collapse_set = set(collapse)
-
-        spatial_dims = [
-            (dim, chunk)
-            for dim, chunk in zip(schema.dimensions, schema.chunk_shape, strict=True)
-            if dim.is_spatial and dim.name not in collapse_set
-        ]
-
         replaced_count = sum(1 for dim in schema.dimensions if dim.name in collapse_set)
 
-        new_dimensions = [dim for dim, _ in spatial_dims]
-        new_chunk_shape = [chunk for _, chunk in spatial_dims]
+        if replaced_count > 0 and self.chunksize is None:
+            msg = "chunksize must be provided when collapsing spatial dimensions into 'trace'."
+            raise ValueError(msg)
 
-        if replaced_count > 0:
-            new_dimensions.append(DimensionSpec(name=_TRACE_DIM, is_spatial=True, is_calculated=True))
-            new_chunk_shape.append(self.chunksize)
-
-        for dim, chunk in zip(schema.dimensions, schema.chunk_shape, strict=True):
-            if not dim.is_spatial:
-                new_dimensions.append(dim)
-                new_chunk_shape.append(chunk)
-
+        new_dimensions, new_chunk_shape, new_shard_shape = _reshape_axes(
+            schema,
+            drop_names=collapse_set,
+            trace_size=self.chunksize if replaced_count > 0 else None,
+        )
         new_coordinates = self._rewrite_coordinates(schema, collapse, collapse_set, replaced_count)
 
-        return schema.model_copy(
-            update={
-                "dimensions": new_dimensions,
-                "coordinates": new_coordinates,
-                "chunk_shape": tuple(new_chunk_shape),
-            }
+        return ResolvedSchema.model_validate(
+            schema.model_copy(
+                update={
+                    "dimensions": new_dimensions,
+                    "coordinates": new_coordinates,
+                    "chunk_shape": new_chunk_shape,
+                    "shard_shape": new_shard_shape,
+                }
+            ).model_dump()
         )
 
     @staticmethod

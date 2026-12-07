@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import zarr
 from zarr.codecs import ZFPY as zarr_ZFPY  # noqa: N811
 from zarr.codecs import BloscCodec
 
@@ -35,6 +36,7 @@ from mdio.builder.xarray_builder import _get_dimension_names
 from mdio.builder.xarray_builder import _get_fill_value
 from mdio.builder.xarray_builder import _get_zarr_chunks
 from mdio.builder.xarray_builder import _get_zarr_shape
+from mdio.builder.xarray_builder import _get_zarr_shards
 from mdio.builder.xarray_builder import to_xarray_dataset
 from mdio.constants import fill_value_map
 
@@ -350,3 +352,53 @@ def test_seismic_poststack_3d_acceptance_to_xarray_dataset(tmp_path: Path) -> No
 
     file_path = f"{tmp_path}/{xr_ds.attrs['name']}.zarr"
     to_mdio(xr_ds, output_path=file_path, mode="w-", compute=False)
+
+
+def test_regular_chunk_shape_shard_schema_and_validation() -> None:
+    """``RegularChunkShape.shard_shape`` validates multiples and aliases to ``shardShape``."""
+    cfg = RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(8, 8, 16))
+    dumped = cfg.model_dump(by_alias=True, exclude_none=True)
+    assert dumped == {"chunkShape": (4, 4, 8), "shardShape": (8, 8, 16)}
+
+    json_schema = Dataset.model_json_schema()
+    regular_props = json_schema["$defs"]["RegularChunkShape"]["properties"]
+    assert "shardShape" in regular_props
+
+    with pytest.raises(ValueError, match="must match the rank"):
+        RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(8, 8))
+
+    with pytest.raises(ValueError, match="positive integer multiple"):
+        RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(6, 8, 16))
+
+
+def test_to_xarray_dataset_sharding_zarr_v3_and_v2_rejection(tmp_path: Path) -> None:
+    """Sharding writes Zarr v3 ``shards`` encoding and raises on Zarr v2."""
+    grid = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(8, 8, 16)))
+    dataset = (
+        MDIODatasetBuilder("sharded_dataset")
+        .add_dimension("inline", 12)
+        .add_dimension("crossline", 10)
+        .add_dimension("depth", 20)
+        .add_variable(
+            "data",
+            dimensions=("inline", "crossline", "depth"),
+            data_type=ScalarType.FLOAT32,
+            metadata=VariableMetadata(chunk_grid=grid),
+        )
+        .build()
+    )
+
+    variable = dataset.variables[0]
+    assert _get_zarr_shards(variable) == (8, 8, 16)
+
+    with zarr.config.set({"default_zarr_format": 3}):
+        xr_ds = to_xarray_dataset(dataset)
+        assert xr_ds["data"].encoding["chunks"] == (4, 4, 8)
+        assert xr_ds["data"].encoding["shards"] == (8, 8, 16)
+        assert xr_ds["data"].chunksizes == {"inline": (8, 4), "crossline": (8, 2), "depth": (16, 4)}
+
+        file_path = tmp_path / "sharded.mdio"
+        to_mdio(dataset=xr_ds, output_path=file_path, mode="w", compute=False)
+
+    with zarr.config.set({"default_zarr_format": 2}), pytest.raises(ValueError, match="Zarr v3"):
+        to_xarray_dataset(dataset)
