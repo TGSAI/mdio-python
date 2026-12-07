@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -12,15 +14,19 @@ import numpy as np
 import zarr
 from dask.array import Array
 from dask.array import map_blocks
+from psutil import virtual_memory
 from tqdm.auto import tqdm
 from zarr import open_group as zarr_open_group
 
 from mdio.api.io import _normalize_storage_options
-from mdio.builder.schemas.v1.stats import CenteredBinHistogram
-from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
+from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
+from mdio.segy._shard_writer import ShardLayout
+from mdio.segy._stats import StatsAccumulator
+from mdio.segy._trace_fetch import FETCH_BATCH_REQUESTS
+from mdio.segy._trace_fetch import FETCH_REQUEST_BYTES
 from mdio.segy._workers import trace_worker
 from mdio.segy._workers import trace_worker_init
 from mdio.segy.creation import SegyPartRecord
@@ -29,29 +35,144 @@ from mdio.segy.creation import serialize_to_segy_stack
 from mdio.segy.utilities import find_trailing_ones_index
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     from numpy.typing import NDArray
     from segy import SegyFactory
     from upath import UPath
     from xarray import Dataset as xr_Dataset
     from zarr import Array as zarr_Array
 
+    from mdio.builder.schemas.v1.stats import SummaryStatistics
     from mdio.segy.file import SegyFileArguments
 
+logger = logging.getLogger(__name__)
 
-def _create_stats() -> SummaryStatistics:
-    histogram = CenteredBinHistogram(bin_centers=[], counts=[])
-    return SummaryStatistics(count=0, min=0, max=0, sum=0, sum_squares=0, histogram=histogram)
-
-
-def _update_stats(final_stats: SummaryStatistics, partial_stats: SummaryStatistics) -> None:
-    final_stats.count += partial_stats.count
-    final_stats.min = min(final_stats.min, partial_stats.min)
-    final_stats.max = max(final_stats.max, partial_stats.max)
-    final_stats.sum += partial_stats.sum
-    final_stats.sum_squares += partial_stats.sum_squares
+# Memory estimation constants for bounding sharded worker concurrency against host RAM.
+_WORKER_BASE_BYTES = 256 * 1024**2
+_TRACE_HEADER_BYTES = 240
+_WORKER_MEMORY_TOTAL_FRACTION = 0.75
+_WORKER_MEMORY_AVAILABLE_FRACTION = 0.9
+# Cap per-worker C-Blosc thread count when spare CPU cores are assigned to RAM-throttled workers.
+_MAX_BLOSC_THREADS_PER_WORKER = 4
 
 
-def to_zarr(  # noqa: PLR0913, PLR0915
+@dataclass(frozen=True, slots=True)
+class _IngestPlan:
+    """Resolved worker tiling, concurrency, and per-worker Blosc threading for one ``to_zarr`` run."""
+
+    worker_chunks: tuple[int, ...]
+    num_blocks: int
+    num_workers: int
+    blosc_threads: int
+    unit: Literal["block", "shard"]
+
+
+def _direct_shard_worker_bytes(
+    worker_block: tuple[int, ...],
+    dtype: np.dtype[np.generic],
+    inner_chunks: tuple[int, ...],
+    shards: tuple[int, ...],
+) -> int:
+    """Estimate peak resident bytes of a worker streaming shards through ``ShardColumn``.
+
+    Because ``ShardColumn`` streams encoded inner chunks straight into ``obstore`` writers as each
+    spatial block is read, persistent shard-buffer memory is bounded by one ``obstore`` part buffer
+    per active time shard rather than the full shard column's compressed data.
+    """
+    n_samples = int(worker_block[-1])
+    trace_bytes = n_samples * dtype.itemsize + _TRACE_HEADER_BYTES
+    region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
+    column_traces = int(np.prod(inner_chunks[:-1], dtype=np.int64))
+    chunk_bytes = int(np.prod(inner_chunks, dtype=np.int64)) * dtype.itemsize
+    n_time_shards = -(-n_samples // shards[-1])
+    stream_buffer_bytes = n_time_shards * SHARD_STREAM_BUFFER_BYTES
+    header_bytes = 2 * region_traces * _TRACE_HEADER_BYTES
+    read_phase_bytes = column_traces * trace_bytes + min(
+        column_traces * trace_bytes,
+        FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES,
+    )
+    return _WORKER_BASE_BYTES + stream_buffer_bytes + header_bytes + chunk_bytes + read_phase_bytes
+
+
+def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generic]) -> int:
+    """Estimate peak resident bytes of a worker writing a full dense shard through Zarr."""
+    n_samples = int(worker_block[-1])
+    trace_bytes = n_samples * dtype.itemsize + _TRACE_HEADER_BYTES
+    region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
+    region_data_bytes = region_traces * n_samples * dtype.itemsize
+    fetch_window_bytes = min(region_traces * trace_bytes, FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES)
+    # In-place fetch_traces buffer + bounded cat_ranges window + dense Zarr write (~2x).
+    return _WORKER_BASE_BYTES + region_traces * trace_bytes + fetch_window_bytes + 2 * region_data_bytes
+
+
+def _memory_bounded_worker_count(requested_workers: int, worker_bytes: int) -> int:
+    """Bound sharded worker processes so their estimated resident memory fits on the host."""
+    memory = virtual_memory()
+    budget = min(
+        int(memory.total * _WORKER_MEMORY_TOTAL_FRACTION),
+        int(memory.available * _WORKER_MEMORY_AVAILABLE_FRACTION),
+    )
+    worker_count = max(1, min(requested_workers, budget // worker_bytes))
+    if worker_count < requested_workers:
+        logger.warning(
+            "Reduced sharded import workers from %s to %s to keep estimated memory within %s bytes.",
+            requested_workers,
+            worker_count,
+            budget,
+        )
+    return worker_count
+
+
+def _blosc_threads_per_worker(import_cpus: int, num_workers: int) -> int:
+    """Assign spare CPU cores to C-Blosc compression without exceeding ``import_cpus``."""
+    return min(_MAX_BLOSC_THREADS_PER_WORKER, max(1, import_cpus // max(1, num_workers)))
+
+
+def _plan_ingest(data_array: zarr_Array, import_cpus: int) -> _IngestPlan:
+    """Compute worker tiling and RAM-bounded concurrency from the target Zarr array.
+
+    Both the parent planner and spawned workers evaluate :meth:`ShardLayout.from_array` against the
+    same immutable store metadata in the same Python environment, so the worker execution strategy
+    matches the memory estimate used here.
+    """
+    shards = data_array.shards
+    write_block = shards if shards is not None else data_array.chunks
+    worker_chunks = (*write_block[:-1], data_array.shape[-1])  # un-chunk sample axis
+    num_blocks = int(ChunkIterator(shape=data_array.shape, chunks=worker_chunks).num_chunks)
+    requested_workers = min(num_blocks, import_cpus)
+
+    if shards is None:
+        return _IngestPlan(
+            worker_chunks=worker_chunks,
+            num_blocks=num_blocks,
+            num_workers=requested_workers,
+            blosc_threads=_blosc_threads_per_worker(import_cpus, requested_workers),
+            unit="block",
+        )
+
+    effective_block = tuple(min(b, s) for b, s in zip(worker_chunks, data_array.shape, strict=True))
+    shard_layout = ShardLayout.from_array(data_array)
+    if shard_layout is not None:
+        worker_bytes = _direct_shard_worker_bytes(
+            effective_block,
+            data_array.dtype,
+            inner_chunks=tuple(data_array.chunks),
+            shards=tuple(shards),
+        )
+    else:
+        worker_bytes = _dense_worker_bytes(effective_block, data_array.dtype)
+    num_workers = _memory_bounded_worker_count(requested_workers, worker_bytes)
+    return _IngestPlan(
+        worker_chunks=worker_chunks,
+        num_blocks=num_blocks,
+        num_workers=num_workers,
+        blosc_threads=_blosc_threads_per_worker(import_cpus, num_workers),
+        unit="shard",
+    )
+
+
+def to_zarr(  # noqa: PLR0913
     segy_file_kwargs: SegyFileArguments,
     output_path: UPath,
     grid_map: zarr_Array,
@@ -68,23 +189,15 @@ def to_zarr(  # noqa: PLR0913, PLR0915
         data_variable_name: Name of the data variable in the dataset.
 
     Returns:
-        None
+        SummaryStatistics over all ingested non-zero samples.
     """
     settings = MDIOSettings()
-
     data = dataset[data_variable_name]
-
-    final_stats = _create_stats()
-
-    data_variable_chunks = data.encoding.get("chunks")
-    worker_chunks = data_variable_chunks[:-1] + (data.shape[-1],)  # un-chunk sample axis
-    chunk_iter = ChunkIterator(shape=data.shape, chunks=worker_chunks, dim_names=data.dims)
-    num_chunks = chunk_iter.num_chunks
 
     zarr_format = zarr.config.get("default_zarr_format")
     use_consolidated = zarr_format == ZarrFormat.V2
 
-    # Open zarr group once in main process (used for final stats update below).
+    # Open zarr group once in main process (single source of truth for layout, planning, and stats).
     storage_options = _normalize_storage_options(output_path)
     zarr_group = zarr_open_group(
         output_path.as_posix(),
@@ -92,17 +205,19 @@ def to_zarr(  # noqa: PLR0913, PLR0915
         storage_options=storage_options,
         use_consolidated=use_consolidated,
     )
+    data_array = zarr_group[data_variable_name]
+    plan = _plan_ingest(data_array, settings.import_cpus)
+    chunk_iter = ChunkIterator(shape=data_array.shape, chunks=plan.worker_chunks, dim_names=data.dims)
 
     # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
     # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
-    num_workers = min(num_chunks, settings.import_cpus)
     context = mp.get_context("spawn")
 
     # Open the SEG-Y file, Zarr output handles, and transfer the compressed grid map once per worker
     # via the initializer. The grid map stays a compressed in-memory Zarr array and is sliced lazily
     # inside each worker, so we avoid both re-pickling per block and materializing the full dense map.
     executor = ProcessPoolExecutor(
-        max_workers=num_workers,
+        max_workers=plan.num_workers,
         mp_context=context,
         initializer=trace_worker_init,
         initargs=(
@@ -112,27 +227,27 @@ def to_zarr(  # noqa: PLR0913, PLR0915
             use_consolidated,
             data_variable_name,
             grid_map,
+            plan.blosc_threads,
         ),
     )
 
     with executor:
-        futures = []
-        for region in chunk_iter:
-            # Only the lightweight region is pickled per block; shared inputs live in worker state.
-            future = executor.submit(trace_worker, region)
-            futures.append(future)
+        futures = [executor.submit(trace_worker, region) for region in chunk_iter]
 
         iterable = tqdm(
             as_completed(futures),
-            total=num_chunks,
-            unit="block",
+            total=plan.num_blocks,
+            unit=plan.unit,
             desc="Ingesting traces",
         )
-
+        # Stream compact per-chunk summaries into StatsAccumulator (16 bytes/chunk, folded once
+        # with math.fsum so results are independent of completion order for a given chunk layout).
+        stats = StatsAccumulator()
         for future in iterable:
-            result = future.result()
-            if result is not None:
-                _update_stats(final_stats, result)
+            for chunk_stat in future.result():
+                stats.add(chunk_stat)
+
+        final_stats = stats.finalize()
 
     # Update statistics using the already-open zarr group
     # Xarray doesn't directly support incremental attribute updates when appending to an existing Zarr store.

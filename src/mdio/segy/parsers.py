@@ -13,6 +13,7 @@ from tqdm.auto import tqdm
 
 from mdio.core.config import MDIOSettings
 from mdio.segy._workers import header_scan_worker
+from mdio.segy._workers import header_scan_worker_init
 
 if TYPE_CHECKING:
     from segy.arrays import HeaderArray
@@ -58,8 +59,13 @@ def parse_headers(
     # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
     # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
     context = mp.get_context("spawn")
-    with ProcessPoolExecutor(num_workers, mp_context=context) as executor:
-        lazy_work = executor.map(header_scan_worker, repeat(segy_file_kwargs), trace_ranges, repeat(subset))
+    with ProcessPoolExecutor(
+        num_workers,
+        mp_context=context,
+        initializer=header_scan_worker_init,
+        initargs=(segy_file_kwargs,),
+    ) as executor:
+        lazy_work = executor.map(header_scan_worker, repeat(None), trace_ranges, repeat(subset))
 
         if progress_bar is True:
             lazy_work = tqdm(
