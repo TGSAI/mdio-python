@@ -11,6 +11,7 @@ from tqdm.dask import TqdmCallback
 from mdio.api.io import _normalize_path
 from mdio.api.io import open_mdio
 from mdio.core.config import MDIOSettings
+from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy.blocked_io import to_segy
 from mdio.segy.creation import concat_files
 from mdio.segy.creation import mdio_spec_to_segy
@@ -73,6 +74,14 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
 
     input_path = _normalize_path(input_path)
     output_path = _normalize_path(output_path)
+
+    if client is None and try_export_sharded_to_segy(
+        segy_spec=segy_spec,
+        input_path=input_path,
+        output_path=output_path,
+        selection_mask=selection_mask,
+    ):
+        return
 
     # First we open with vanilla zarr backend and then get some info
     # We will re-open with `new_chunks` and Dask later in mdio_spec_to_segy
