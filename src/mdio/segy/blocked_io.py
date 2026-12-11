@@ -19,11 +19,13 @@ from tqdm.auto import tqdm
 from zarr import open_group as zarr_open_group
 
 from mdio.api.io import _normalize_storage_options
+from mdio.constants import OBSTORE_CLIENT
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
 from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
 from mdio.segy._shard_writer import ShardLayout
+from mdio.segy._shard_writer import require_obstore
 from mdio.segy._stats import StatsAccumulator
 from mdio.segy._trace_fetch import FETCH_BATCH_REQUESTS
 from mdio.segy._trace_fetch import FETCH_REQUEST_BYTES
@@ -66,6 +68,7 @@ class _IngestPlan:
     num_workers: int
     blosc_threads: int
     unit: Literal["block", "shard"]
+    use_obstore: bool = False
 
 
 def _direct_shard_worker_bytes(
@@ -129,13 +132,21 @@ def _blosc_threads_per_worker(import_cpus: int, num_workers: int) -> int:
     return min(_MAX_BLOSC_THREADS_PER_WORKER, max(1, import_cpus // max(1, num_workers)))
 
 
-def _plan_ingest(data_array: zarr_Array, import_cpus: int) -> _IngestPlan:
+def _plan_ingest(
+    data_array: zarr_Array,
+    import_cpus: int,
+    *,
+    use_obstore: bool = False,
+) -> _IngestPlan:
     """Compute worker tiling and RAM-bounded concurrency from the target Zarr array.
 
-    Both the parent planner and spawned workers evaluate :meth:`ShardLayout.from_array` against the
-    same immutable store metadata in the same Python environment, so the worker execution strategy
+    Both the parent planner and spawned workers evaluate :meth:`ShardLayout.try_from_array` against
+    the same immutable store metadata when ``use_obstore=True``, so the worker execution strategy
     matches the memory estimate used here.
     """
+    if use_obstore:
+        require_obstore()
+
     shards = data_array.shards
     write_block = shards if shards is not None else data_array.chunks
     worker_chunks = (*write_block[:-1], data_array.shape[-1])  # un-chunk sample axis
@@ -143,16 +154,22 @@ def _plan_ingest(data_array: zarr_Array, import_cpus: int) -> _IngestPlan:
     requested_workers = min(num_blocks, import_cpus)
 
     if shards is None:
+        if use_obstore:
+            logger.warning(
+                "Experimental 'obstore' ingestion is not yet supported for unsharded arrays "
+                "(we are working on this implementation); falling back to standard fsspec/Zarr writes."
+            )
         return _IngestPlan(
             worker_chunks=worker_chunks,
             num_blocks=num_blocks,
             num_workers=requested_workers,
             blosc_threads=_blosc_threads_per_worker(import_cpus, requested_workers),
             unit="block",
+            use_obstore=False,
         )
 
     effective_block = tuple(min(b, s) for b, s in zip(worker_chunks, data_array.shape, strict=True))
-    shard_layout = ShardLayout.from_array(data_array)
+    shard_layout = ShardLayout.try_from_array(data_array) if use_obstore else None
     if shard_layout is not None:
         worker_bytes = _direct_shard_worker_bytes(
             effective_block,
@@ -169,69 +186,26 @@ def _plan_ingest(data_array: zarr_Array, import_cpus: int) -> _IngestPlan:
         num_workers=num_workers,
         blosc_threads=_blosc_threads_per_worker(import_cpus, num_workers),
         unit="shard",
+        use_obstore=shard_layout is not None,
     )
 
 
-def to_zarr(  # noqa: PLR0913
-    segy_file_kwargs: SegyFileArguments,
-    output_path: UPath,
-    grid_map: zarr_Array,
-    dataset: xr_Dataset,
-    data_variable_name: str,
+def _run_ingest_pool(
+    plan: _IngestPlan,
+    chunk_iter: ChunkIterator,
+    initargs: tuple[object, ...],
 ) -> SummaryStatistics:
-    """Blocked I/O from SEG-Y to chunked `xarray.Dataset`.
-
-    Args:
-        segy_file_kwargs: SEG-Y file arguments.
-        output_path: Output universal path for the output MDIO dataset.
-        grid_map: Zarr array with grid map for the traces.
-        dataset: Handle for xarray.Dataset we are writing trace data
-        data_variable_name: Name of the data variable in the dataset.
-
-    Returns:
-        SummaryStatistics over all ingested non-zero samples.
-    """
-    settings = MDIOSettings()
-    data = dataset[data_variable_name]
-
-    zarr_format = zarr.config.get("default_zarr_format")
-    use_consolidated = zarr_format == ZarrFormat.V2
-
-    # Open zarr group once in main process (single source of truth for layout, planning, and stats).
-    storage_options = _normalize_storage_options(output_path)
-    zarr_group = zarr_open_group(
-        output_path.as_posix(),
-        mode="r+",
-        storage_options=storage_options,
-        use_consolidated=use_consolidated,
-    )
-    data_array = zarr_group[data_variable_name]
-    plan = _plan_ingest(data_array, settings.import_cpus)
-    chunk_iter = ChunkIterator(shape=data_array.shape, chunks=plan.worker_chunks, dim_names=data.dims)
-
+    """Execute trace ingestion across spawned worker processes and fold summary statistics."""
     # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
     # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
     context = mp.get_context("spawn")
-
-    # Open the SEG-Y file, Zarr output handles, and transfer the compressed grid map once per worker
-    # via the initializer. The grid map stays a compressed in-memory Zarr array and is sliced lazily
-    # inside each worker, so we avoid both re-pickling per block and materializing the full dense map.
     executor = ProcessPoolExecutor(
         max_workers=plan.num_workers,
         mp_context=context,
         initializer=trace_worker_init,
-        initargs=(
-            segy_file_kwargs,
-            output_path.as_posix(),
-            storage_options,
-            use_consolidated,
-            data_variable_name,
-            grid_map,
-            plan.blosc_threads,
-        ),
+        initargs=initargs,
     )
-
-    with executor:
+    try:
         futures = [executor.submit(trace_worker, region) for region in chunk_iter]
 
         iterable = tqdm(
@@ -247,7 +221,75 @@ def to_zarr(  # noqa: PLR0913
             for chunk_stat in future.result():
                 stats.add(chunk_stat)
 
-        final_stats = stats.finalize()
+        return stats.finalize()
+    except BaseException:
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+
+def to_zarr(  # noqa: PLR0913
+    segy_file_kwargs: SegyFileArguments,
+    output_path: UPath,
+    grid_map: zarr_Array,
+    dataset: xr_Dataset,
+    data_variable_name: str,
+    client: Literal["obstore"] | None = None,
+) -> SummaryStatistics:
+    """Blocked I/O from SEG-Y to chunked `xarray.Dataset`.
+
+    Args:
+        segy_file_kwargs: SEG-Y file arguments.
+        output_path: Output universal path for the output MDIO dataset.
+        grid_map: Zarr array with grid map for the traces.
+        dataset: Handle for xarray.Dataset we are writing trace data
+        data_variable_name: Name of the data variable in the dataset.
+        client: Storage backend client. ``None`` uses standard fsspec/Zarr writes; ``"obstore"``
+            opts into experimental direct streaming ``obstore`` shard writes.
+
+    Returns:
+        SummaryStatistics over all ingested non-zero samples.
+
+    Raises:
+        ValueError: If ``client`` is not ``None`` or ``"obstore"``.
+    """
+    if client is not None and client != OBSTORE_CLIENT:
+        msg = f"Unsupported client {client!r}. Expected None or {OBSTORE_CLIENT!r}."
+        raise ValueError(msg)
+
+    settings = MDIOSettings()
+    data = dataset[data_variable_name]
+
+    zarr_format = zarr.config.get("default_zarr_format")
+    use_consolidated = zarr_format == ZarrFormat.V2
+
+    # Open zarr group once in main process (single source of truth for layout, planning, and stats).
+    storage_options = _normalize_storage_options(output_path)
+    zarr_group = zarr_open_group(
+        output_path.as_posix(),
+        mode="r+",
+        storage_options=storage_options,
+        use_consolidated=use_consolidated,
+    )
+    data_array = zarr_group[data_variable_name]
+    plan = _plan_ingest(data_array, settings.import_cpus, use_obstore=(client == OBSTORE_CLIENT))
+    chunk_iter = ChunkIterator(shape=data_array.shape, chunks=plan.worker_chunks, dim_names=data.dims)
+
+    # Open the SEG-Y file, Zarr output handles, and transfer the compressed grid map once per worker
+    # via the initializer. The grid map stays a compressed in-memory Zarr array and is sliced lazily
+    # inside each worker, so we avoid both re-pickling per block and materializing the full dense map.
+    initargs = (
+        segy_file_kwargs,
+        output_path.as_posix(),
+        storage_options,
+        use_consolidated,
+        data_variable_name,
+        grid_map,
+        plan.blosc_threads,
+        plan.use_obstore,
+    )
+    final_stats = _run_ingest_pool(plan, chunk_iter, initargs)
 
     # Update statistics using the already-open zarr group
     # Xarray doesn't directly support incremental attribute updates when appending to an existing Zarr store.

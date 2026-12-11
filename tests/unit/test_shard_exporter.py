@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -26,9 +29,12 @@ from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy._shard_writer import ShardLayout
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from segy.schema import SegySpec
+
+    from mdio.builder.templates.base import AbstractDatasetTemplate
 
 
 def _make_spec(fields: list[HeaderField]) -> SegySpec:
@@ -47,7 +53,11 @@ def _make_spec(fields: list[HeaderField]) -> SegySpec:
     return spec
 
 
-def _make_template(name: str, chunk_shape: tuple[int, ...], shard_shape: tuple[int, ...] | None = None):
+def _make_template(
+    name: str,
+    chunk_shape: tuple[int, ...],
+    shard_shape: tuple[int, ...] | None = None,
+) -> AbstractDatasetTemplate:
     tmpl = TemplateRegistry().get(name)
     tmpl.full_chunk_shape = chunk_shape
     tmpl.full_shard_shape = shard_shape
@@ -59,24 +69,19 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def _write_synthetic_3d_segy(
+def _write_synthetic_3d_segy(  # noqa: PLR0913
     path: Path,
     segy_spec: SegySpec,
     *,
     inlines: list[int],
     crosslines: list[int],
     n_samples: int,
-    drop_pred=None,
+    drop_pred: Callable[[int, int], bool] | None = None,
     seed: int = 7,
 ) -> Path:
     rng = np.random.default_rng(seed)
     factory = SegyFactory(spec=segy_spec, sample_interval=2000, samples_per_trace=n_samples)
-    coords = [
-        (il, xl)
-        for il in inlines
-        for xl in crosslines
-        if drop_pred is None or not drop_pred(il, xl)
-    ]
+    coords = [(il, xl) for il in inlines for xl in crosslines if drop_pred is None or not drop_pred(il, xl)]
     n_traces = len(coords)
     headers = factory.create_trace_header_template(n_traces)
     headers["coordinate_scalar"] = -100
@@ -111,7 +116,7 @@ def _export_both_and_assert_identical(
     fast_sgy = tmp_path / f"{tag}_fast.sgy"
     dask_sgy = tmp_path / f"{tag}_dask.sgy"
 
-    # 1. Streaming obstore + pwrite path (default for sharded stores).
+    # 1. Streaming obstore + pwrite path (explicit client="obstore").
     used_fast = try_export_sharded_to_segy(
         segy_spec=segy_spec,
         input_path=UPath(mdio_path),
@@ -120,14 +125,13 @@ def _export_both_and_assert_identical(
     )
     assert used_fast is True
 
-    # 2. Reference Dask path (forced by disabling the fast path).
-    with patch("mdio.converters.mdio.try_export_sharded_to_segy", return_value=False):
-        mdio_to_segy(
-            segy_spec=segy_spec,
-            input_path=mdio_path,
-            output_path=dask_sgy,
-            selection_mask=selection_mask,
-        )
+    # 2. Reference fsspec/Dask path (default client=None).
+    mdio_to_segy(
+        segy_spec=segy_spec,
+        input_path=mdio_path,
+        output_path=dask_sgy,
+        selection_mask=selection_mask,
+    )
 
     assert fast_sgy.stat().st_size == dask_sgy.stat().st_size
     assert _sha256(fast_sgy) == _sha256(dask_sgy)
@@ -171,6 +175,7 @@ class TestShardedExportParity:
             input_path=src_sgy,
             output_path=mdio_dir,
             overwrite=True,
+            client="obstore",
         )
 
         # Full export via mdio_to_segy must match both Dask export AND original SEG-Y traces.
@@ -183,10 +188,16 @@ class TestShardedExportParity:
         mask[5, 5] = False
         _export_both_and_assert_identical(spec, mdio_dir, tmp_path, tag="masked_3d", selection_mask=mask)
 
-        # Also exercise mdio_to_segy default dispatch directly (no monkeypatch).
-        via_public = tmp_path / "public_dispatch.sgy"
-        mdio_to_segy(segy_spec=spec, input_path=mdio_dir, output_path=via_public, selection_mask=mask)
-        assert _sha256(via_public) == _sha256(tmp_path / "masked_3d_dask.sgy")
+        # Exercise public mdio_to_segy(..., client="obstore") dispatch directly.
+        via_obstore = tmp_path / "public_obstore.sgy"
+        mdio_to_segy(
+            segy_spec=spec,
+            input_path=mdio_dir,
+            output_path=via_obstore,
+            selection_mask=mask,
+            client="obstore",
+        )
+        assert _sha256(via_obstore) == _sha256(tmp_path / "masked_3d_dask.sgy")
 
     def test_2d_full_and_masked_parity(
         self,
@@ -330,12 +341,13 @@ class TestShardedExportParity:
 class TestShardedExportContracts:
     """Validation, fallback, and planning contracts for streaming sharded export."""
 
-    def test_unsharded_store_returns_false_and_falls_back(
+    def test_unsharded_store_warns_and_falls_back(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Unsharded MDIO returns False from try_export_sharded_to_segy."""
+        """Unsharded MDIO warns about work-in-progress obstore support and falls back to fsspec."""
         monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
         spec = _make_spec(
             [
@@ -351,21 +363,165 @@ class TestShardedExportContracts:
             n_samples=8,
         )
         mdio_dir = tmp_path / "unsharded.mdio"
+        with caplog.at_level(logging.WARNING, logger="mdio.segy.blocked_io"):
+            segy_to_mdio(
+                segy_spec=spec,
+                mdio_template=_make_template("PostStack3DTime", (4, 4, 8), None),
+                input_path=src_sgy,
+                output_path=mdio_dir,
+                overwrite=True,
+                client="obstore",
+            )
+        assert any("working on this implementation" in rec.message for rec in caplog.records)
+
+        caplog.clear()
+        out_sgy = tmp_path / "out.sgy"
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
+            mdio_to_segy(
+                segy_spec=spec,
+                input_path=mdio_dir,
+                output_path=out_sgy,
+                client="obstore",
+            )
+        assert any("working on this implementation" in rec.message for rec in caplog.records)
+        assert _sha256(out_sgy) == _sha256(src_sgy)
+
+    def test_client_dispatch_defaults_to_fsspec_and_validates_identifier(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``client=None`` stays on fsspec; ``client='obstore'`` opts in; invalid strings raise."""
+        monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
+        spec = _make_spec(
+            [
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+            ]
+        )
+        src_sgy = _write_synthetic_3d_segy(
+            tmp_path / "dispatch.sgy",
+            spec,
+            inlines=[1, 2, 3, 4],
+            crosslines=[10, 11, 12, 13],
+            n_samples=8,
+        )
+        mdio_dir = tmp_path / "dispatch.mdio"
+
+        # Default client=None must ingest sharded stores via fsspec/Zarr without invoking obstore.
+        with patch("mdio.segy._shard_writer.ShardLayout.from_array") as mock_layout:
+            segy_to_mdio(
+                segy_spec=spec,
+                mdio_template=_make_template("PostStack3DTime", (2, 2, 4), (4, 4, 8)),
+                input_path=src_sgy,
+                output_path=mdio_dir,
+                overwrite=True,
+            )
+            mock_layout.assert_not_called()
+
+        # Default client=None on export must not invoke obstore exporter.
+        fsspec_out = tmp_path / "fsspec_out.sgy"
+        with patch("mdio.converters.mdio.try_export_sharded_to_segy") as mock_fast:
+            mdio_to_segy(segy_spec=spec, input_path=mdio_dir, output_path=fsspec_out)
+            mock_fast.assert_not_called()
+        assert _sha256(fsspec_out) == _sha256(src_sgy)
+
+        # Invalid client strings fail fast with ValueError.
+        with pytest.raises(ValueError, match="Unsupported client"):
+            segy_to_mdio(
+                segy_spec=spec,
+                mdio_template=_make_template("PostStack3DTime", (2, 2, 4), (4, 4, 8)),
+                input_path=src_sgy,
+                output_path=tmp_path / "bad.mdio",
+                overwrite=True,
+                client="unknown",  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="Unsupported client"):
+            mdio_to_segy(
+                segy_spec=spec,
+                input_path=mdio_dir,
+                output_path=tmp_path / "bad.sgy",
+                client="unknown",  # type: ignore[arg-type]
+            )
+
+    def test_in_process_thread_fallback_and_atomic_cleanup_on_failure(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Daemon/non-spawn contexts run via threads cleanly; worker errors leave no corrupt file."""
+        monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
+        monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "4")
+        spec = _make_spec(
+            [
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+            ]
+        )
+        src_sgy = _write_synthetic_3d_segy(
+            tmp_path / "fallback.sgy",
+            spec,
+            inlines=list(range(1, 9)),
+            crosslines=list(range(1, 9)),
+            n_samples=12,
+        )
+        mdio_dir = tmp_path / "fallback.mdio"
         segy_to_mdio(
             segy_spec=spec,
-            mdio_template=_make_template("PostStack3DTime", (4, 4, 8), None),
+            mdio_template=_make_template("PostStack3DTime", (2, 2, 4), (4, 4, 8)),
             input_path=src_sgy,
             output_path=mdio_dir,
             overwrite=True,
+            client="obstore",
         )
-        assert (
+
+        # 1. Simulate a daemonic process (e.g. Dask/Celery worker) -> runs via ThreadPoolExecutor.
+        daemon_out = tmp_path / "daemon_out.sgy"
+        with patch.object(
+            _shard_exporter.mp,
+            "current_process",
+            return_value=SimpleNamespace(daemon=True, pid=os.getpid()),
+        ):
+            used = try_export_sharded_to_segy(
+                segy_spec=spec,
+                input_path=UPath(mdio_dir),
+                output_path=UPath(daemon_out),
+            )
+        assert used is True
+        assert _sha256(daemon_out) == _sha256(src_sgy)
+
+        # 2. Simulate spawn bootstrap RuntimeError -> falls back cleanly to in-process threads.
+        boot_out = tmp_path / "boot_out.sgy"
+
+        def _bootstrap_fail(*_args: object, **_kwargs: object) -> int:
+            msg = (
+                "An attempt has been made to start a new process before the "
+                "current process has finished its bootstrapping phase."
+            )
+            raise RuntimeError(msg)
+
+        with patch.object(_shard_exporter, "_run_process_tasks", side_effect=_bootstrap_fail):
+            used_boot = try_export_sharded_to_segy(
+                segy_spec=spec,
+                input_path=UPath(mdio_dir),
+                output_path=UPath(boot_out),
+            )
+        assert used_boot is True
+        assert _sha256(boot_out) == _sha256(src_sgy)
+
+        # 3. Mid-export failure must NOT leave output_path or stray .tmp files behind.
+        failed_out = tmp_path / "failed_out.sgy"
+        with (
+            patch.object(_shard_exporter, "_run_export_tasks", side_effect=OSError("simulated I/O error")),
+            pytest.raises(OSError, match="simulated I/O error"),
+        ):
             try_export_sharded_to_segy(
                 segy_spec=spec,
                 input_path=UPath(mdio_dir),
-                output_path=UPath(tmp_path / "out.sgy"),
+                output_path=UPath(failed_out),
             )
-            is False
-        )
+        assert not failed_out.exists()
+        assert list(tmp_path.glob(".failed_out.sgy.*.tmp")) == []
 
     def test_error_conditions_match_dask_path(
         self,

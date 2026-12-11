@@ -10,6 +10,7 @@ from tqdm.dask import TqdmCallback
 
 from mdio.api.io import _normalize_path
 from mdio.api.io import open_mdio
+from mdio.constants import OBSTORE_CLIENT
 from mdio.core.config import MDIOSettings
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy.blocked_io import to_segy
@@ -25,6 +26,7 @@ except ImportError:
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from segy.schema import SegySpec
     from upath import UPath
@@ -34,8 +36,8 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
     segy_spec: SegySpec,
     input_path: UPath | Path | str,
     output_path: UPath | Path | str,
-    selection_mask: np.ndarray = None,
-    client: distributed.Client = None,
+    selection_mask: np.ndarray | None = None,
+    client: distributed.Client | Literal["obstore"] | None = None,
 ) -> None:
     """Convert MDIO file to SEG-Y format.
 
@@ -52,12 +54,17 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
         input_path: Store or URL (and cloud options) for MDIO file.
         output_path: Path to the output SEG-Y file.
         selection_mask: Array that lists the subset of traces
-        client: Dask client. If `None` we will use local threaded scheduler. If `auto` is used we
-            will create multiple processes (with 8 threads each).
+        client: Execution/storage client. ``None`` (default) uses the fsspec backend with Dask's
+            local threaded scheduler. Pass ``"obstore"`` to opt into the experimental direct
+            streaming ``obstore`` exporter for sharded Zarr v3 stores (warns and falls back to
+            fsspec/Dask when ineligible, e.g. unsharded stores). Pass a Dask
+            ``distributed.Client`` to export across a distributed cluster.
 
     Raises:
-        ImportError: if distributed package isn't installed but requested.
-        ValueError: if cut mask is empty, i.e. no traces will be written.
+        ImportError: if distributed package isn't installed when a distributed client is provided,
+            or if ``obstore`` isn't installed when ``client="obstore"``.
+        ValueError: if cut mask is empty, i.e. no traces will be written, or if ``client`` is an
+            unsupported string identifier.
 
     Examples:
         To export an existing local MDIO file to SEG-Y we use the code snippet below. This will
@@ -75,13 +82,20 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
     input_path = _normalize_path(input_path)
     output_path = _normalize_path(output_path)
 
-    if client is None and try_export_sharded_to_segy(
-        segy_spec=segy_spec,
-        input_path=input_path,
-        output_path=output_path,
-        selection_mask=selection_mask,
-    ):
-        return
+    dask_client: distributed.Client | None = None
+    if isinstance(client, str):
+        if client != OBSTORE_CLIENT:
+            msg = f"Unsupported client {client!r}. Expected None, {OBSTORE_CLIENT!r}, or a Dask distributed.Client."
+            raise ValueError(msg)
+        if try_export_sharded_to_segy(
+            segy_spec=segy_spec,
+            input_path=input_path,
+            output_path=output_path,
+            selection_mask=selection_mask,
+        ):
+            return
+    else:
+        dask_client = client
 
     # First we open with vanilla zarr backend and then get some info
     # We will re-open with `new_chunks` and Dask later in mdio_spec_to_segy
@@ -96,10 +110,10 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
 
     creation_args = [segy_spec, input_path, output_path, new_chunks]
 
-    if client is not None:
+    if dask_client is not None:
         if distributed is not None:
             # This is in case we work with big data
-            feature = client.submit(mdio_spec_to_segy, *creation_args)
+            feature = dask_client.submit(mdio_spec_to_segy, *creation_args)
             dataset, segy_factory = feature.result()
         else:
             msg = "Distributed client was provided, but `distributed` is not installed"
@@ -154,7 +168,7 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
                 file_root=tmp_dir.name,
             )
 
-            if client is not None:
+            if dask_client is not None:
                 block_records = block_records.compute()
             else:
                 block_records = block_records.compute(num_workers=settings.export_cpus)
@@ -162,7 +176,7 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
         ordered_files = [rec.path for rec in block_records.ravel() if rec != 0]
         ordered_files = [output_path] + ordered_files
 
-        if client is not None:
-            _ = client.submit(concat_files, paths=ordered_files).result()
+        if dask_client is not None:
+            _ = dask_client.submit(concat_files, paths=ordered_files).result()
         else:
             concat_files(paths=ordered_files, progress=True)

@@ -9,6 +9,7 @@ import numpy as np
 from segy.config import SegyFileSettings
 
 from mdio.api.io import _normalize_path
+from mdio.constants import OBSTORE_CLIENT
 from mdio.converters.exceptions import GridTraceCountError
 from mdio.core.grid import Grid
 from mdio.ingestion.dataset_factory import build_mdio_dataset
@@ -23,12 +24,14 @@ from mdio.ingestion.segy.reader import read_index_headers
 from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
+from mdio.segy._shard_writer import require_obstore
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
 from mdio.segy.utilities import build_mdio_header_type
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from segy.config import SegyHeaderOverrides
     from segy.schema import SegySpec
@@ -115,6 +118,15 @@ def _build_grid(dimensions: list[Dimension], indexed_headers: np.ndarray, num_tr
     return grid
 
 
+def _validate_ingest_client(client: Literal["obstore"] | None) -> None:
+    """Validate the optional ingestion ``client`` selector and check dependencies."""
+    if client is not None and client != OBSTORE_CLIENT:
+        msg = f"Unsupported client {client!r}. Expected None or {OBSTORE_CLIENT!r}."
+        raise ValueError(msg)
+    if client == OBSTORE_CLIENT:
+        require_obstore()
+
+
 def segy_to_mdio(  # noqa: PLR0913
     segy_spec: SegySpec,
     mdio_template: AbstractDatasetTemplate,
@@ -123,6 +135,7 @@ def segy_to_mdio(  # noqa: PLR0913
     overwrite: bool = False,
     grid_overrides: GridOverrides | None = None,
     segy_header_overrides: SegyHeaderOverrides | None = None,
+    client: Literal["obstore"] | None = None,
 ) -> None:
     """Convert SEG-Y file to MDIO dataset.
 
@@ -134,12 +147,19 @@ def segy_to_mdio(  # noqa: PLR0913
         overwrite: Whether to overwrite existing output.
         grid_overrides: Grid override configuration.
         segy_header_overrides: Specific header overrides.
+        client: Storage backend client. ``None`` (default) uses standard fsspec/Zarr writes;
+            ``"obstore"`` opts into the experimental streaming ``obstore`` writer for sharded
+            Zarr v3 stores (warns and falls back when ineligible, e.g. unsharded stores).
 
     Raises:  # noqa: DOC502
         FileExistsError: If output path exists and overwrite is False.
-        ValueError: If required fields are missing or required calculated dimensions are missing.
+        ImportError: If ``client="obstore"`` is requested without ``obstore`` installed.
+        ValueError: If ``client`` is unsupported, required fields are missing, or required
+            calculated dimensions are missing.
         GridTraceCountError: If built grid live trace count does not match SEG-Y file trace count.
     """
+    _validate_ingest_client(client)
+
     validate_overrides_for_template(grid_overrides, mdio_template)
     validate_spec_in_template(segy_spec, mdio_template)
 
@@ -196,4 +216,5 @@ def segy_to_mdio(  # noqa: PLR0913
         file_info=segy_file_info,
         segy_file_kwargs=segy_file_kwargs,
         output_path=output_path,
+        client=client,
     )

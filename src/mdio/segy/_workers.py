@@ -174,6 +174,7 @@ def trace_worker_init(  # noqa: PLR0913
     data_variable_name: str,
     grid_map: zarr_Array,
     blosc_threads: int = 1,
+    use_obstore: bool = False,
 ) -> None:
     """Initialize per-process state for trace ingestion workers.
 
@@ -189,6 +190,8 @@ def trace_worker_init(  # noqa: PLR0913
         grid_map: Compressed in-memory Zarr array mapping live traces to their positions.
         blosc_threads: C-Blosc thread count per worker process (1 when unthrottled; >1 when spare
             CPU cores are available due to RAM-bounded or small-block worker counts).
+        use_obstore: Whether to use experimental streaming ``obstore`` shard writes instead of
+            standard fsspec/Zarr writes.
     """
     global _worker_state  # noqa: PLW0603
 
@@ -207,13 +210,14 @@ def trace_worker_init(  # noqa: PLR0913
     )
 
     data_array = zarr_group[data_variable_name]
+    shard_layout = ShardLayout.try_from_array(data_array) if use_obstore else None
     _worker_state = _WorkerState(
         segy_file=SegyFile(**segy_file_kwargs),
         data_array=data_array,
         header_array=zarr_group.get("headers"),
         raw_header_array=zarr_group.get("raw_headers"),
         grid_map=grid_map,
-        shard_layout=ShardLayout.from_array(data_array),
+        shard_layout=shard_layout,
     )
 
 

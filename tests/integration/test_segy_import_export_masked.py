@@ -747,6 +747,7 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
         output_path=sharded_mdio,
         mdio_template=sharded_template,
         overwrite=True,
+        client="obstore",
     )
 
     ds_trad = open_mdio(trad_mdio)
@@ -761,10 +762,12 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
     assert_array_equal(ds_sharded["headers"].values, ds_trad["headers"].values)
     assert ds_sharded["amplitude"].attrs["statsV1"] == ds_trad["amplitude"].attrs["statsV1"]
 
-    # Round-trip export from the sharded MDIO store must match the grid-ordered SEG-Y traces.
-    exported = tmp_path / "roundtrip.sgy"
-    mdio_to_segy(segy_spec=spec, input_path=sharded_mdio, output_path=exported)
-    orig_sgy = SegyFileWrapper(segy_path, spec=spec)
-    exp_sgy = SegyFileWrapper(exported, spec=spec)
-    assert exp_sgy.num_traces == orig_sgy.num_traces
-    assert_array_equal(exp_sgy.trace[:].sample, orig_sgy.trace[:].sample[np.argsort(perm)])
+    # Round-trip export from the sharded MDIO store must match the grid-ordered SEG-Y traces
+    # for both the default fsspec/Dask path (client=None) and the experimental obstore path.
+    for tag, client in (("fsspec", None), ("obstore", "obstore")):
+        exported = tmp_path / f"roundtrip_{tag}.sgy"
+        mdio_to_segy(segy_spec=spec, input_path=sharded_mdio, output_path=exported, client=client)
+        orig_sgy = SegyFileWrapper(segy_path, spec=spec)
+        exp_sgy = SegyFileWrapper(exported, spec=spec)
+        assert exp_sgy.num_traces == orig_sgy.num_traces
+        assert_array_equal(exp_sgy.trace[:].sample, orig_sgy.trace[:].sample[np.argsort(perm)])

@@ -15,6 +15,8 @@ from mdio.ingestion.segy.file_headers import add_segy_file_headers
 from mdio.segy import blocked_io
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     from upath import UPath
 
     from mdio.builder.schemas import Dataset
@@ -57,6 +59,7 @@ def serialize_to_mdio(  # noqa: PLR0913
     file_info: SegyFileInfo,
     segy_file_kwargs: SegyFileArguments,
     output_path: UPath,
+    client: Literal["obstore"] | None = None,
 ) -> None:
     """Serialize the constructed MDIO Dataset and populate it with trace data.
 
@@ -71,6 +74,8 @@ def serialize_to_mdio(  # noqa: PLR0913
         file_info: Metadata info of the SEG-Y file.
         segy_file_kwargs: SEG-Y file arguments.
         output_path: Universal output path for writing.
+        client: Storage backend client (``None`` for fsspec/Zarr, ``"obstore"`` for experimental
+            streaming sharded writes).
     """
     # 1. Convert to xarray dataset
     xr_dataset = to_xarray_dataset(mdio_ds=mdio_ds)
@@ -116,4 +121,5 @@ def serialize_to_mdio(  # noqa: PLR0913
         grid_map=grid.map,
         dataset=xr_dataset,
         data_variable_name=schema.default_variable_name,
+        client=client,
     )

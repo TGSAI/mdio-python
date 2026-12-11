@@ -306,7 +306,7 @@ class TestShardColumnStoreAgnostic:
         column2.flush()
 
     def test_fsspec_url_and_options_translation(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Cloud ``FsspecStore`` protocols (including GCS ``gs``) and storage options map cleanly."""
+        """Cloud ``FsspecStore`` protocols (S3, GCS, Azure) and storage options map cleanly."""
         captured: list[tuple[str, dict[str, object]]] = []
 
         def _fake_from_url(url: str, **kwargs: object) -> ObstoreMemoryStore:
@@ -321,7 +321,12 @@ class TestShardColumnStoreAgnostic:
                 protocol=("s3", "s3a"),
                 storage_options={
                     "anon": True,
-                    "client_kwargs": {"endpoint_url": "http://localhost:9000", "region_name": "us-east-2"},
+                    "requester_pays": True,
+                    "client_kwargs": {
+                        "endpoint_url": "http://localhost:9000",
+                        "region_name": "us-east-2",
+                        "verify": False,
+                    },
                 },
             ),
         )
@@ -329,17 +334,73 @@ class TestShardColumnStoreAgnostic:
 
         gcs_like = SimpleNamespace(
             path="/gcs-bucket/ds.mdio",
-            fs=SimpleNamespace(protocol=("gcs", "gs"), storage_options={}),
+            fs=SimpleNamespace(protocol=("gcs", "gs"), storage_options={"token": "/path/to/sa.json"}),
         )
         _shard_writer._obstore_from_fsspec(gcs_like)  # type: ignore[arg-type]
+
+        gcs_adc = SimpleNamespace(
+            path="gcs-bucket/adc.mdio",
+            fs=SimpleNamespace(
+                protocol=("gcs", "gs"),
+                storage_options={"token": "google_default", "endpoint_url": "http://localhost:4443"},
+            ),
+        )
+        _shard_writer._obstore_from_fsspec(gcs_adc)  # type: ignore[arg-type]
+
+        azure_like = SimpleNamespace(
+            path="container/ds.mdio",
+            fs=SimpleNamespace(
+                protocol=("abfs", "abfss"),
+                storage_options={"account_name": "acct", "sas_token": "sv=2024", "use_emulator": True},
+            ),
+        )
+        _shard_writer._obstore_from_fsspec(azure_like)  # type: ignore[arg-type]
 
         assert captured == [
             (
                 "s3://my-bucket/prefix/ds.mdio",
-                {"endpoint": "http://localhost:9000", "region": "us-east-2", "skip_signature": True},
+                {
+                    "endpoint": "http://localhost:9000",
+                    "region": "us-east-2",
+                    "skip_signature": True,
+                    "request_payer": True,
+                    "client_options": {"allow_http": True, "allow_invalid_certificates": True},
+                },
             ),
-            ("gs://gcs-bucket/ds.mdio", {}),
+            ("gs://gcs-bucket/ds.mdio", {"service_account": "/path/to/sa.json"}),
+            (
+                "gs://gcs-bucket/adc.mdio",
+                {"base_url": "http://localhost:4443", "client_options": {"allow_http": True}},
+            ),
+            (
+                "abfs://container/ds.mdio",
+                {"account_name": "acct", "sas_key": "sv=2024", "use_emulator": True},
+            ),
         ]
+
+        # Unsupported fsspec options / memory store raise TypeError instead of silently dropping credentials.
+        s3_profile = SimpleNamespace(
+            path="my-bucket/ds.mdio",
+            fs=SimpleNamespace(protocol=("s3",), storage_options={"profile": "custom"}),
+        )
+        with pytest.raises(TypeError, match="profile"):
+            _shard_writer._obstore_from_fsspec(s3_profile)  # type: ignore[arg-type]
+
+        azure_conn_str = SimpleNamespace(
+            path="container/ds.mdio",
+            fs=SimpleNamespace(
+                protocol=("az",), storage_options={"connection_string": "DefaultEndpointsProtocol=https"}
+            ),
+        )
+        with pytest.raises(TypeError, match="connection_string"):
+            _shard_writer._obstore_from_fsspec(azure_conn_str)  # type: ignore[arg-type]
+
+        mem_store = SimpleNamespace(
+            path="/vol.mdio",
+            fs=SimpleNamespace(protocol="memory", storage_options={}),
+        )
+        with pytest.raises(TypeError, match="MemoryFileSystem"):
+            _shard_writer._obstore_from_fsspec(mem_store)  # type: ignore[arg-type]
 
 
 class TestShardColumnStreaming:
@@ -474,6 +535,7 @@ class TestIngestPlanning:
         assert plan_unsharded.num_blocks == 4
         assert plan_unsharded.num_workers == 4
         assert plan_unsharded.unit == "block"
+        assert plan_unsharded.use_obstore is False
 
         sharded = zarr.create_array(
             store=ZarrObjectStore(ObstoreMemoryStore()),
@@ -483,11 +545,48 @@ class TestIngestPlanning:
             dtype=np.float32,
             zarr_format=3,
         )
-        plan_sharded = blocked_io._plan_ingest(sharded, import_cpus=8)
-        assert plan_sharded.worker_chunks == (8, 8, 32)
-        assert plan_sharded.num_blocks == 4
-        assert plan_sharded.num_workers == 4
-        assert plan_sharded.unit == "shard"
+        # Default (use_obstore=False) keeps sharded writes on standard fsspec/Zarr.
+        plan_sharded_default = blocked_io._plan_ingest(sharded, import_cpus=8)
+        assert plan_sharded_default.worker_chunks == (8, 8, 32)
+        assert plan_sharded_default.num_blocks == 4
+        assert plan_sharded_default.num_workers == 4
+        assert plan_sharded_default.unit == "shard"
+        assert plan_sharded_default.use_obstore is False
+
+        plan_sharded_obstore = blocked_io._plan_ingest(sharded, import_cpus=8, use_obstore=True)
+        assert plan_sharded_obstore.unit == "shard"
+        assert plan_sharded_obstore.use_obstore is True
+
+    def test_plan_ingest_obstore_warns_and_falls_back_when_ineligible(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Requesting obstore on unsharded or unsupported stores warns and falls back to fsspec."""
+        unsharded = zarr.create_array(
+            store=ZarrObjectStore(ObstoreMemoryStore()),
+            shape=(16, 16, 32),
+            chunks=(8, 8, 16),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        with caplog.at_level(logging.WARNING, logger="mdio.segy.blocked_io"):
+            plan = blocked_io._plan_ingest(unsharded, import_cpus=4, use_obstore=True)
+        assert plan.use_obstore is False
+        assert any("working on this implementation" in rec.message for rec in caplog.records)
+
+        caplog.clear()
+        unsupported = zarr.create_array(
+            store=ZarrMemoryStore(),
+            shape=(16, 16, 32),
+            chunks=(4, 4, 8),
+            shards=(8, 8, 16),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"):
+            plan_unsupported = blocked_io._plan_ingest(unsupported, import_cpus=4, use_obstore=True)
+        assert plan_unsupported.use_obstore is False
+        assert any("falling back to standard fsspec path" in rec.message for rec in caplog.records)
 
     def test_bounds_workers_under_tight_memory(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """High per-worker memory caps requested workers against available RAM."""
