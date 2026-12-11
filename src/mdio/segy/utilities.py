@@ -117,7 +117,7 @@ def project_headers_to_segy_spec(headers: DaskArray, segy_spec: SegySpec) -> Das
     Returns:
         Dask array with a packed, native-byte-order dtype ordered like the SegySpec.
 
-    Raises:
+    Raises:  # noqa: DOC502
         ValueError: If SegySpec requests header fields that do not exist in MDIO headers.
     """
     target_names, target_dtype = _resolve_projected_header_dtype(headers.dtype, segy_spec)
