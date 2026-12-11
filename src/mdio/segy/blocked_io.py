@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import logging
-import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures import as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,7 +12,6 @@ import zarr
 from dask.array import Array
 from dask.array import map_blocks
 from psutil import virtual_memory
-from tqdm.auto import tqdm
 from zarr import open_group as zarr_open_group
 
 from mdio.api.io import _normalize_storage_options
@@ -23,6 +19,11 @@ from mdio.constants import OBSTORE_CLIENT
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
+from mdio.segy._pool import TRACE_HEADER_BYTES
+from mdio.segy._pool import WORKER_BASE_BYTES
+from mdio.segy._pool import blosc_threads_per_worker
+from mdio.segy._pool import iter_spawn_pool
+from mdio.segy._pool import memory_bounded_worker_count
 from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
 from mdio.segy._shard_writer import ShardLayout
 from mdio.segy._shard_writer import require_obstore
@@ -50,14 +51,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Memory estimation constants for bounding sharded worker concurrency against host RAM.
-_WORKER_BASE_BYTES = 256 * 1024**2
-_TRACE_HEADER_BYTES = 240
-_WORKER_MEMORY_TOTAL_FRACTION = 0.75
-_WORKER_MEMORY_AVAILABLE_FRACTION = 0.9
-# Cap per-worker C-Blosc thread count when spare CPU cores are assigned to RAM-throttled workers.
-_MAX_BLOSC_THREADS_PER_WORKER = 4
-
 
 @dataclass(frozen=True, slots=True)
 class _IngestPlan:
@@ -84,52 +77,44 @@ def _direct_shard_worker_bytes(
     per active time shard rather than the full shard column's compressed data.
     """
     n_samples = int(worker_block[-1])
-    trace_bytes = n_samples * dtype.itemsize + _TRACE_HEADER_BYTES
+    trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
     region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
     column_traces = int(np.prod(inner_chunks[:-1], dtype=np.int64))
     chunk_bytes = int(np.prod(inner_chunks, dtype=np.int64)) * dtype.itemsize
     n_time_shards = -(-n_samples // shards[-1])
     stream_buffer_bytes = n_time_shards * SHARD_STREAM_BUFFER_BYTES
-    header_bytes = 2 * region_traces * _TRACE_HEADER_BYTES
+    header_bytes = 2 * region_traces * TRACE_HEADER_BYTES
     read_phase_bytes = column_traces * trace_bytes + min(
         column_traces * trace_bytes,
         FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES,
     )
-    return _WORKER_BASE_BYTES + stream_buffer_bytes + header_bytes + chunk_bytes + read_phase_bytes
+    return WORKER_BASE_BYTES + stream_buffer_bytes + header_bytes + chunk_bytes + read_phase_bytes
 
 
 def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generic]) -> int:
     """Estimate peak resident bytes of a worker writing a full dense shard through Zarr."""
     n_samples = int(worker_block[-1])
-    trace_bytes = n_samples * dtype.itemsize + _TRACE_HEADER_BYTES
+    trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
     region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
     region_data_bytes = region_traces * n_samples * dtype.itemsize
     fetch_window_bytes = min(region_traces * trace_bytes, FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES)
     # In-place fetch_traces buffer + bounded cat_ranges window + dense Zarr write (~2x).
-    return _WORKER_BASE_BYTES + region_traces * trace_bytes + fetch_window_bytes + 2 * region_data_bytes
+    return WORKER_BASE_BYTES + region_traces * trace_bytes + fetch_window_bytes + 2 * region_data_bytes
 
 
 def _memory_bounded_worker_count(requested_workers: int, worker_bytes: int) -> int:
     """Bound sharded worker processes so their estimated resident memory fits on the host."""
-    memory = virtual_memory()
-    budget = min(
-        int(memory.total * _WORKER_MEMORY_TOTAL_FRACTION),
-        int(memory.available * _WORKER_MEMORY_AVAILABLE_FRACTION),
+    return memory_bounded_worker_count(
+        requested_workers,
+        worker_bytes,
+        memory=virtual_memory(),
+        label="sharded import",
     )
-    worker_count = max(1, min(requested_workers, budget // worker_bytes))
-    if worker_count < requested_workers:
-        logger.warning(
-            "Reduced sharded import workers from %s to %s to keep estimated memory within %s bytes.",
-            requested_workers,
-            worker_count,
-            budget,
-        )
-    return worker_count
 
 
 def _blosc_threads_per_worker(import_cpus: int, num_workers: int) -> int:
     """Assign spare CPU cores to C-Blosc compression without exceeding ``import_cpus``."""
-    return min(_MAX_BLOSC_THREADS_PER_WORKER, max(1, import_cpus // max(1, num_workers)))
+    return blosc_threads_per_worker(import_cpus, num_workers)
 
 
 def _plan_ingest(
@@ -196,37 +181,22 @@ def _run_ingest_pool(
     initargs: tuple[object, ...],
 ) -> SummaryStatistics:
     """Execute trace ingestion across spawned worker processes and fold summary statistics."""
-    # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
-    # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
-    context = mp.get_context("spawn")
-    executor = ProcessPoolExecutor(
-        max_workers=plan.num_workers,
-        mp_context=context,
+    # Stream compact per-chunk summaries into StatsAccumulator (16 bytes/chunk, folded once
+    # with math.fsum so results are independent of completion order for a given chunk layout).
+    stats = StatsAccumulator()
+    for chunk_stats in iter_spawn_pool(
+        num_workers=plan.num_workers,
         initializer=trace_worker_init,
         initargs=initargs,
-    )
-    try:
-        futures = [executor.submit(trace_worker, region) for region in chunk_iter]
-
-        iterable = tqdm(
-            as_completed(futures),
-            total=plan.num_blocks,
-            unit=plan.unit,
-            desc="Ingesting traces",
-        )
-        # Stream compact per-chunk summaries into StatsAccumulator (16 bytes/chunk, folded once
-        # with math.fsum so results are independent of completion order for a given chunk layout).
-        stats = StatsAccumulator()
-        for future in iterable:
-            for chunk_stat in future.result():
-                stats.add(chunk_stat)
-
-        return stats.finalize()
-    except BaseException:
-        executor.shutdown(wait=True, cancel_futures=True)
-        raise
-    else:
-        executor.shutdown(wait=True)
+        worker=trace_worker,
+        tasks=chunk_iter,
+        total=plan.num_blocks,
+        unit=plan.unit,
+        desc="Ingesting traces",
+    ):
+        for chunk_stat in chunk_stats:
+            stats.add(chunk_stat)
+    return stats.finalize()
 
 
 def to_zarr(  # noqa: PLR0913

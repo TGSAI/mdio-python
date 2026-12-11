@@ -22,6 +22,8 @@ from concurrent.futures import Future
 from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from typing import Any
+from typing import cast
 
 import numpy as np
 from zarr.storage import FsspecStore as ZarrFsspecStore
@@ -59,7 +61,6 @@ except ImportError:
 
 if TYPE_CHECKING:
     from types import TracebackType
-    from typing import Any
     from typing import Self
 
     from obstore import AsyncWritableFile
@@ -172,7 +173,61 @@ def _translate_s3_options(
         if token:
             config["session_token"] = token
 
+    _apply_s3_additional_kwargs(storage_options.get("s3_additional_kwargs"), config)
+    _apply_s3_config_kwargs(storage_options.get("config_kwargs"), config)
+
     return config, client_options
+
+
+_S3_ADDITIONAL_KEY_MAP: dict[str, str] = {
+    "ServerSideEncryption": "server_side_encryption",
+    "SSEKMSKeyId": "sse_kms_key_id",
+}
+
+
+def _apply_s3_additional_kwargs(additional: object, config: dict[str, Any]) -> None:
+    """Translate supported ``s3_additional_kwargs`` or raise ``TypeError`` on unsupported keys."""
+    if not additional:
+        return
+    if not isinstance(additional, dict):
+        msg = f"Unsupported s3_additional_kwargs type for obstore: {type(additional).__name__}."
+        raise TypeError(msg)
+    for key, val in additional.items():
+        if key in _S3_ADDITIONAL_KEY_MAP:
+            if val:
+                config[_S3_ADDITIONAL_KEY_MAP[key]] = str(val)
+        elif key == "RequestPayer":
+            if val:
+                config["request_payer"] = True
+        else:
+            msg = f"fsspec S3 s3_additional_kwargs option {key!r} is not supported by obstore."
+            raise TypeError(msg)
+
+
+def _apply_s3_config_kwargs(config_kwargs: object, config: dict[str, Any]) -> None:
+    """Translate supported ``config_kwargs`` or raise ``TypeError`` on unsupported keys."""
+    if not config_kwargs:
+        return
+    if not isinstance(config_kwargs, dict):
+        msg = f"Unsupported config_kwargs type for obstore: {type(config_kwargs).__name__}."
+        raise TypeError(msg)
+    for key, val in config_kwargs.items():
+        if key == "signature_version":
+            if isinstance(val, str) and val.lower() == "unsigned":
+                config["skip_signature"] = True
+            else:
+                msg = f"fsspec S3 config_kwargs signature_version={val!r} is not supported by obstore."
+                raise TypeError(msg)
+        elif key == "s3" and isinstance(val, dict):
+            for s3_key, s3_val in val.items():
+                if s3_key == "addressing_style" and s3_val in ("virtual", "path"):
+                    config["virtual_hosted_style_request"] = s3_val == "virtual"
+                else:
+                    msg = f"fsspec S3 config_kwargs['s3'][{s3_key!r}]={s3_val!r} is not supported by obstore."
+                    raise TypeError(msg)
+        else:
+            msg = f"fsspec S3 config_kwargs option {key!r} is not supported by obstore."
+            raise TypeError(msg)
 
 
 def _translate_gcs_options(
@@ -290,8 +345,8 @@ def _obstore_from_fsspec(store: ZarrFsspecStore, *, mkdir: bool = True) -> Objec
         scheme=scheme,
     )
     if client_options:
-        return obstore_store.from_url(url, client_options=client_options, **config)
-    return obstore_store.from_url(url, **config)
+        return cast("ObjectStore", obstore_store.from_url(url, client_options=client_options, **config))  # type: ignore[call-overload]
+    return cast("ObjectStore", obstore_store.from_url(url, **config))  # type: ignore[call-overload]
 
 
 def _resolve_obstore(store_path: StorePath, *, mkdir: bool = True) -> tuple[ObjectStore, str]:
@@ -670,7 +725,14 @@ class ShardColumn:
                 self._finalize_shard(shard_index)
 
     def abort(self) -> None:
-        """Settle in-flight operations and drop open writers without committing partial shards."""
+        """Settle in-flight operations and drop open writers without committing partial shards.
+
+        Note:
+            ``obstore``'s ``WritableFile`` does not currently expose an explicit ``abort()`` API.
+            Dropping open writers prevents partial shards from becoming visible objects, but on
+            S3/GCS any multipart parts already uploaded beyond ``SHARD_STREAM_BUFFER_BYTES`` remain
+            incomplete until the bucket's incomplete-multipart-upload lifecycle rule expires them.
+        """
         self._flushed = True
         self._settle_all()
         for shard_index in range(len(self._writers)):

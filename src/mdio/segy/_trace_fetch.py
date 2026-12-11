@@ -15,9 +15,6 @@ import numpy as np
 from segy.arrays import HeaderArray
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer
-    from collections.abc import Sequence
-
     from segy import SegyFile
 
 # One range request is at most 8 MiB of whole traces.
@@ -49,15 +46,10 @@ def plan_trace_runs(sorted_traces: np.ndarray, max_traces: int) -> list[tuple[in
     return runs
 
 
-def _read_ranges(segy_file: SegyFile, starts: list[int], ends: list[int]) -> Sequence[Buffer]:
-    """Fetch byte ranges via direct zero-copy storage reads when available, else fsspec."""
-    storage = getattr(segy_file, "_storage", None)
-    read_range_buffers = getattr(storage, "read_range_buffers", None)
-    if callable(read_range_buffers):
-        result: Sequence[Buffer] = read_range_buffers(starts, ends)
-        return result
-    fallback: list[bytes] = segy_file.fs.cat_ranges([segy_file.url] * len(starts), starts, ends, on_error="raise")
-    return fallback
+def _read_ranges(segy_file: SegyFile, starts: list[int], ends: list[int]) -> list[bytes]:
+    """Fetch byte ranges concurrently via fsspec ``cat_ranges``."""
+    blobs: list[bytes] = segy_file.fs.cat_ranges([segy_file.url] * len(starts), starts, ends, on_error="raise")
+    return blobs
 
 
 def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> HeaderArray:

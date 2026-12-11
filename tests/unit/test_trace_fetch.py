@@ -164,6 +164,44 @@ class TestFetchTraces:
             fetch_traces(segy_file, np.array([0, 8], dtype=np.int64))
 
 
+class TestFetchTraceHeaders:
+    """``fetch_trace_headers`` handles empty ranges, bounds errors, short reads, and overrides."""
+
+    def test_empty_and_out_of_bounds_ranges(self, tmp_path: Path) -> None:
+        """Empty trace ranges decode cleanly; invalid bounds raise IndexError."""
+        segy_file, _ = _write_segy(
+            tmp_path / "hdr_bounds.sgy",
+            endianness=Endianness.BIG,
+            data_format=SegyScalarType.FLOAT32,
+            num_traces=8,
+        )
+        empty = fetch_trace_headers(segy_file, (4, 4))
+        assert empty.size == 0
+        assert empty.dtype == segy_file.header[0:1].dtype
+
+        for bad_range in ((-1, 2), (5, 3), (0, 9)):
+            with pytest.raises(IndexError, match="out of bounds"):
+                fetch_trace_headers(segy_file, bad_range)
+
+    def test_short_read_raises_os_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Truncated range responses during header scans raise ``OSError``."""
+        segy_file, _ = _write_segy(
+            tmp_path / "hdr_short.sgy",
+            endianness=Endianness.BIG,
+            data_format=SegyScalarType.FLOAT32,
+            num_traces=12,
+        )
+        orig_cat_ranges = segy_file.fs.cat_ranges
+
+        def _truncated(*args: object, **kwargs: object) -> list[bytes]:
+            blobs = orig_cat_ranges(*args, **kwargs)
+            return [blobs[0][:-1], *blobs[1:]]
+
+        monkeypatch.setattr(segy_file.fs, "cat_ranges", _truncated)
+        with pytest.raises(OSError, match="Short read from"):
+            fetch_trace_headers(segy_file, (0, 8))
+
+
 class TestSummarizeAndMergeStats:
     """Row-slab ``summarize_samples`` and ``merge_stats`` match masked-array reference semantics."""
 

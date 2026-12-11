@@ -68,8 +68,10 @@ def serialize_to_mdio(  # noqa: PLR0913
 
     Args:
         mdio_ds: The constructed Dataset schema model.
-        grid: The built ingestion Grid.
-        non_dim_coords: Non-dimension coordinate arrays extracted from trace headers.
+        grid: The built ingestion Grid. Note: ``grid.live_mask`` is cleared to ``None`` once
+            written to the Zarr store so host RAM is freed before spawning worker processes.
+        non_dim_coords: Non-dimension coordinate arrays extracted from trace headers. Note: the
+            mapping is cleared in place after coordinates are scattered onto the dataset.
         schema: Resolved schema of the dataset.
         file_info: Metadata info of the SEG-Y file.
         segy_file_kwargs: SEG-Y file arguments.

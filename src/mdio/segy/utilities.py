@@ -73,7 +73,7 @@ def _resolve_projected_header_dtype(
 ) -> tuple[list[str], np.dtype[Any]]:
     """Validate MDIO header fields against ``segy_spec`` and return ``(target_names, target_dtype)``."""
     spec_header_dtype = segy_spec.trace.header.dtype
-    target_names = list(spec_header_dtype.names)
+    target_names = list(spec_header_dtype.names or ())
 
     source_names = source_dtype.names or ()
     missing = [name for name in target_names if name not in source_names]
@@ -91,7 +91,7 @@ def _resolve_projected_header_dtype(
     return target_names, target_dtype
 
 
-def project_headers_array(headers: NDArray, segy_spec: SegySpec) -> NDArray:
+def project_headers_array(headers: NDArray[Any], segy_spec: SegySpec) -> NDArray[Any]:
     """Project a NumPy structured array of MDIO trace headers onto ``segy_spec`` layout."""
     target_names, target_dtype = _resolve_projected_header_dtype(headers.dtype, segy_spec)
     if headers.dtype == target_dtype:

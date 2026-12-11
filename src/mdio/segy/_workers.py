@@ -6,16 +6,15 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numcodecs.blosc
 import numpy as np
 from segy import SegyFile
 from segy.arrays import HeaderArray
 from zarr import open_group as zarr_open_group
-from zarr.core.config import config as zarr_config
 
 from mdio.constants import fill_value_map
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
+from mdio.segy._pool import configure_worker_threading
 from mdio.segy._shard_writer import ShardColumn
 from mdio.segy._shard_writer import ShardLayout
 from mdio.segy._stats import summarize_samples
@@ -192,15 +191,16 @@ def trace_worker_init(  # noqa: PLR0913
             CPU cores are available due to RAM-bounded or small-block worker counts).
         use_obstore: Whether to use experimental streaming ``obstore`` shard writes instead of
             standard fsspec/Zarr writes.
+
+    Raises:
+        RuntimeError: If ``use_obstore`` is True but ``data_variable_name`` does not resolve to an
+            ``obstore``-eligible sharded Zarr v3 array.
     """
     global _worker_state  # noqa: PLW0603
 
     # Keep Zarr single-threaded and bound C-Blosc threads to the planner's per-worker budget so
     # MDIO__IMPORT__CPU_COUNT is honored without oversubscription or unpredictable memory usage.
-    zarr_config.set({"threading.max_workers": 1})
-    n_blosc = max(1, blosc_threads)
-    numcodecs.blosc.use_threads = n_blosc > 1
-    numcodecs.blosc.set_nthreads(n_blosc)
+    configure_worker_threading(blosc_threads)
 
     zarr_group = zarr_open_group(
         output_path,
@@ -210,7 +210,12 @@ def trace_worker_init(  # noqa: PLR0913
     )
 
     data_array = zarr_group[data_variable_name]
-    shard_layout = ShardLayout.try_from_array(data_array) if use_obstore else None
+    shard_layout: ShardLayout | None = None
+    if use_obstore:
+        shard_layout = ShardLayout.from_array(data_array)
+        if shard_layout is None:
+            msg = f"Expected obstore-eligible sharded Zarr v3 array for {data_variable_name!r} inside ingest worker."
+            raise RuntimeError(msg)
     _worker_state = _WorkerState(
         segy_file=SegyFile(**segy_file_kwargs),
         data_array=data_array,

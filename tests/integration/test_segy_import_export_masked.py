@@ -31,6 +31,7 @@ from mdio.segy.file import SegyFileWrapper
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from typing import Literal
 
     from numpy.typing import NDArray
 
@@ -764,7 +765,8 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
 
     # Round-trip export from the sharded MDIO store must match the grid-ordered SEG-Y traces
     # for both the default fsspec/Dask path (client=None) and the experimental obstore path.
-    for tag, client in (("fsspec", None), ("obstore", "obstore")):
+    export_clients: tuple[tuple[str, Literal["obstore"] | None], ...] = (("fsspec", None), ("obstore", "obstore"))
+    for tag, client in export_clients:
         exported = tmp_path / f"roundtrip_{tag}.sgy"
         mdio_to_segy(segy_spec=spec, input_path=sharded_mdio, output_path=exported, client=client)
         orig_sgy = SegyFileWrapper(segy_path, spec=spec)

@@ -616,3 +616,55 @@ class TestShardedExportContracts:
             plan = _plan_export(layout, n_samples=2000, num_tasks=64, export_cpus=32)
         assert 1 <= plan.num_workers < 32
         assert plan.blosc_threads >= 1
+
+    def test_exported_file_respects_umask_and_sparse_header_reads(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Staged export honors process umask (not 0600) and matches Dask on sparse masks."""
+        monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
+        spec = _make_spec(
+            [
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+            ]
+        )
+        src_sgy = _write_synthetic_3d_segy(
+            tmp_path / "sparse.sgy",
+            spec,
+            inlines=list(range(1, 9)),
+            crosslines=list(range(10, 18)),
+            n_samples=8,
+        )
+        mdio_dir = tmp_path / "sparse.mdio"
+        segy_to_mdio(
+            segy_spec=spec,
+            mdio_template=_make_template("PostStack3DTime", (2, 2, 4), (8, 8, 8)),
+            input_path=src_sgy,
+            output_path=mdio_dir,
+            overwrite=True,
+        )
+
+        # Diagonal corners inside one 8x8 shard (4x4=16 inner blocks, only 2 live -> <50% bbox fill).
+        sparse_mask = np.zeros((8, 8), dtype=bool)
+        sparse_mask[0, 0] = True
+        sparse_mask[7, 7] = True
+
+        ref_file = tmp_path / "umask_ref.bin"
+        ref_file.write_bytes(b"")
+        expected_mode = ref_file.stat().st_mode & 0o777
+
+        dask_out = tmp_path / "sparse_dask.sgy"
+        fast_out = tmp_path / "sparse_fast.sgy"
+        mdio_to_segy(segy_spec=spec, input_path=mdio_dir, output_path=dask_out, selection_mask=sparse_mask)
+        mdio_to_segy(
+            segy_spec=spec,
+            input_path=mdio_dir,
+            output_path=fast_out,
+            selection_mask=sparse_mask,
+            client="obstore",
+        )
+
+        assert fast_out.read_bytes() == dask_out.read_bytes()
+        assert (fast_out.stat().st_mode & 0o777) == expected_mode
