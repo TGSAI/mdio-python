@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import logging
 import os
 import threading
 from typing import TYPE_CHECKING
@@ -23,15 +24,19 @@ try:
     import obstore as obstore  # noqa: PLC0414 - explicit re-export for mypy strict mode
     import obstore.store as obstore_store
 
+    OBSTORE_ERRORS: tuple[type[BaseException], ...] = (TypeError, obstore.exceptions.BaseError)
     _OBSTORE_AVAILABLE = True
 except ImportError:
     obstore = None  # type: ignore[assignment]
     obstore_store = None  # type: ignore[assignment]
+    OBSTORE_ERRORS = (TypeError,)
     _OBSTORE_AVAILABLE = False
 
 if TYPE_CHECKING:
     from obstore.store import ObjectStore
     from zarr.storage import StorePath
+
+logger = logging.getLogger(__name__)
 
 _S3_SCHEMES = frozenset({"s3", "s3a"})
 _GCS_SCHEMES = frozenset({"gs", "gcs"})
@@ -47,11 +52,6 @@ _loop_lock = threading.Lock()
 _obstore_loop: asyncio.AbstractEventLoop | None = None
 
 
-def obstore_available() -> bool:
-    """Return True when the optional ``obstore`` package is importable."""
-    return _OBSTORE_AVAILABLE
-
-
 def require_obstore() -> None:
     """Verify the optional ``obstore`` dependency is installed.
 
@@ -64,6 +64,16 @@ def require_obstore() -> None:
         "The 'obstore' package is required when using client='obstore'. Install via 'pip install multidimio[sharding]'."
     )
     raise ImportError(msg)
+
+
+def warn_unsharded_obstore_fallback(operation: str, fallback: str) -> None:
+    """Log the standard warning when ``client='obstore'`` falls back on an unsharded array."""
+    logger.warning(
+        "Experimental 'obstore' %s is not yet supported for unsharded arrays "
+        "(we are working on this implementation); falling back to standard %s.",
+        operation,
+        fallback,
+    )
 
 
 def validate_obstore_client(client: object) -> None:

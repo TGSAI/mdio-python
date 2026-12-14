@@ -26,6 +26,7 @@ from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
 from mdio.segy._obstore import validate_obstore_client
+from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
 from mdio.segy.utilities import build_mdio_header_type
@@ -127,10 +128,7 @@ def _validate_ingest_schema(
     if schema.shard_shape is not None:
         validate_zarr_v3_for_sharding(schema.default_variable_name)
     if client == OBSTORE_CLIENT and schema.shard_shape is None:
-        logger.warning(
-            "Experimental 'obstore' ingestion is not yet supported for unsharded arrays "
-            "(we are working on this implementation); falling back to standard fsspec/Zarr writes."
-        )
+        warn_unsharded_obstore_fallback("ingestion", "fsspec/Zarr writes")
         return None
     return client
 

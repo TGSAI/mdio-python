@@ -13,7 +13,7 @@ from segy.schema import Endianness
 from segy.schema import ScalarType as SegyScalarType
 from segy.standards import get_segy_standard
 
-from mdio.segy._stats import merge_stats
+from mdio.segy._stats import StatsAccumulator
 from mdio.segy._stats import summarize_samples
 from mdio.segy._trace_fetch import fetch_trace_headers
 from mdio.segy._trace_fetch import fetch_traces
@@ -231,8 +231,8 @@ class TestFetchTraceHeaders:
             fetch_trace_headers(segy_file, (0, 8))
 
 
-class TestSummarizeAndMergeStats:
-    """Row-slab ``summarize_samples`` and ``merge_stats`` match masked-array reference semantics."""
+class TestSummarizeAndAccumulateStats:
+    """Row-slab ``summarize_samples`` and ``StatsAccumulator`` match masked-array semantics."""
 
     def test_matches_masked_reference(self) -> None:
         """Matches count, min, max, sum, and sum_squares with zeros excluded."""
@@ -264,13 +264,16 @@ class TestSummarizeAndMergeStats:
         assert np.isnan(summary.sum)
         assert np.isnan(summary.sum_squares)
 
-    def test_merge_stats_does_not_clamp_positive_min_to_zero(self) -> None:
-        """Merging all-positive summaries keeps the true minimum instead of clamping to 0."""
+    def test_accumulator_does_not_clamp_positive_min_to_zero(self) -> None:
+        """Accumulating all-positive summaries keeps the true minimum instead of clamping to 0."""
         s1 = summarize_samples(np.array([[10.0, 20.0]], dtype=np.float32))
         s2 = summarize_samples(np.array([[5.0, 30.0]], dtype=np.float32))
         assert s1 is not None
         assert s2 is not None
-        merged = merge_stats([s1, s2])
+        acc = StatsAccumulator()
+        acc.add(s1)
+        acc.add(s2)
+        merged = acc.finalize()
         assert merged.min == 5.0
         assert merged.max == 30.0
         assert merged.count == 4

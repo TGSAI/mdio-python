@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,8 +18,8 @@ from mdio.constants import OBSTORE_CLIENT
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
-from mdio.segy._obstore import require_obstore
 from mdio.segy._obstore import validate_obstore_client
+from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import blosc_threads_per_worker
@@ -48,8 +47,6 @@ if TYPE_CHECKING:
 
     from mdio.builder.schemas.v1.stats import SummaryStatistics
     from mdio.segy.file import SegyFileArguments
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,9 +114,6 @@ def _plan_ingest(
     :meth:`ShardLayout.from_array` (failing fast on mismatch) so worker execution matches the
     memory budget computed here.
     """
-    if use_obstore:
-        require_obstore()
-
     shards = data_array.shards
     write_block = shards if shards is not None else data_array.chunks
     worker_chunks = (*write_block[:-1], data_array.shape[-1])  # un-chunk sample axis
@@ -128,10 +122,7 @@ def _plan_ingest(
 
     if shards is None:
         if use_obstore:
-            logger.warning(
-                "Experimental 'obstore' ingestion is not yet supported for unsharded arrays "
-                "(we are working on this implementation); falling back to standard fsspec/Zarr writes."
-            )
+            warn_unsharded_obstore_fallback("ingestion", "fsspec/Zarr writes")
         return _IngestPlan(
             worker_chunks=worker_chunks,
             num_blocks=num_blocks,

@@ -24,8 +24,8 @@ from mdio.builder.template_registry import TemplateRegistry
 from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy import _shard_exporter
 from mdio.segy import _shard_writer
-from mdio.segy._shard_exporter import _build_shard_tasks
 from mdio.segy._shard_exporter import _plan_export
+from mdio.segy._shard_exporter import _plan_live_mask_and_tasks
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy._shard_writer import ShardLayout
 
@@ -754,7 +754,7 @@ class TestShardedExportContracts:
             )
 
     def test_build_shard_tasks_offsets_and_ram_bounded_plan(self, tmp_path: Path) -> None:
-        """_build_shard_tasks produces exact C-order offsets and _plan_export bounds workers."""
+        """_plan_live_mask_and_tasks produces exact C-order offsets and _plan_export bounds workers."""
         mask = np.array(
             [
                 [1, 0, 1, 1, 0, 1],
@@ -763,7 +763,7 @@ class TestShardedExportContracts:
             ],
             dtype=bool,
         )
-        tasks = _build_shard_tasks(mask, (2, 4))
+        _, tasks, _ = _plan_live_mask_and_tasks(mask, None, (2, 4))
         # Shard (0, 0) has 3 live traces in row 0; (0, 1) has 1 in row 0; (1, 0) has 2 in row 2; (1, 1) has 1 in row 2.
         by_coord = {t.shard_spatial: t for t in tasks}
         assert set(by_coord) == {(0, 0), (0, 1), (1, 0), (1, 1)}
@@ -879,7 +879,7 @@ class TestShardedExportContracts:
 
         # Verify both full-window and forced small multi-window sweeps produce identical exact ranks.
         for wb in (64 * 1024**2, window_bytes):
-            tasks = _build_shard_tasks(mask, shard_shape, window_bytes=wb)
+            _, tasks, _ = _plan_live_mask_and_tasks(mask, None, shard_shape, window_bytes=wb)
             visited = np.zeros(shape, dtype=bool)
             for task in tasks:
                 sub_mask = mask[task.spatial_slices]
@@ -926,7 +926,7 @@ class TestShardedExportContracts:
             patch.object(_shard_exporter, "zarr_open_group") as mock_open,
             pytest.raises(IsADirectoryError),
         ):
-            try_export_sharded_to_segy(segy_spec=spec, input_path=UPath(unused_mdio), output_path=UPath(existing_dir))
+            mdio_to_segy(segy_spec=spec, input_path=unused_mdio, output_path=existing_dir, client="obstore")
         mock_open.assert_not_called()
 
     def test_fallback_gates_cf_coding_pwrite_protocol_and_zarr_internals(
@@ -942,13 +942,20 @@ class TestShardedExportContracts:
             patch.object(_shard_exporter, "os", SimpleNamespace()),
             caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"),
         ):
-            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / "no_pwrite.sgy"))
+            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "no_pwrite.sgy")
         assert "os.pwrite" in caplog.text
 
         caplog.clear()
         fake_remote = SimpleNamespace(protocol="s3", path="/bucket/out.sgy")
-        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
-            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), fake_remote)  # type: ignore[arg-type]
+        with (
+            patch("mdio.converters.mdio._normalize_path", side_effect=[UPath(mdio_dir), fake_remote]),
+            patch("mdio.converters.mdio.try_export_sharded_to_segy") as mock_fast,
+            patch("mdio.converters.mdio.open_mdio", side_effect=RuntimeError("reached_fallback")),
+            caplog.at_level(logging.WARNING, logger="mdio.converters.mdio"),
+            pytest.raises(RuntimeError, match="reached_fallback"),
+        ):
+            mdio_to_segy(spec, mdio_dir, fake_remote, client="obstore")  # type: ignore[arg-type]
+        mock_fast.assert_not_called()
         assert "local output paths" in caplog.text
 
         caplog.clear()
@@ -956,7 +963,7 @@ class TestShardedExportContracts:
             patch.object(_shard_writer, "_ZARR_INTERNALS_AVAILABLE", False),
             caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"),
         ):
-            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / "no_zarr_internals.sgy"))
+            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "no_zarr_internals.sgy")
         assert "internals unavailable" in caplog.text
 
         grp = zarr.open_group(mdio_dir, mode="r+")
@@ -966,7 +973,7 @@ class TestShardedExportContracts:
             try:
                 caplog.clear()
                 with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
-                    assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / f"cf_{attr_key}.sgy"))
+                    assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / f"cf_{attr_key}.sgy")
                 assert "CF mask/scale coding" in caplog.text
             finally:
                 del grp[var_name].attrs[attr_key]

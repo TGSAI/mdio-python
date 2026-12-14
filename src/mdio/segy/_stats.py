@@ -145,11 +145,3 @@ class StatsAccumulator:
             sum_squares=_exact_sum(self._sum_squares),
             histogram=CenteredBinHistogram(bin_centers=[], counts=[]),
         )
-
-
-def merge_stats(partials: Iterable[ChunkStats]) -> SummaryStatistics:
-    """Combine per-chunk summaries using :class:`StatsAccumulator`."""
-    acc = StatsAccumulator()
-    for partial in partials:
-        acc.add(partial)
-    return acc.finalize()

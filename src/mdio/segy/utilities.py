@@ -67,7 +67,7 @@ def build_mdio_header_type(segy_spec: SegySpec) -> StructuredType:
     return structured
 
 
-def _resolve_projected_header_dtype(
+def resolve_projected_header_dtype(
     source_dtype: np.dtype[Any],
     segy_spec: SegySpec,
 ) -> tuple[list[str], np.dtype[Any]]:
@@ -105,7 +105,7 @@ def _project_fields(
 
 def project_headers_array(headers: NDArray[Any], segy_spec: SegySpec) -> NDArray[Any]:
     """Project a NumPy structured array of MDIO trace headers onto ``segy_spec`` layout."""
-    target_names, target_dtype = _resolve_projected_header_dtype(headers.dtype, segy_spec)
+    target_names, target_dtype = resolve_projected_header_dtype(headers.dtype, segy_spec)
     if headers.dtype == target_dtype:
         return headers
     return _project_fields(headers, target_names, target_dtype)
@@ -129,7 +129,7 @@ def project_headers_to_segy_spec(headers: DaskArray, segy_spec: SegySpec) -> Das
     Raises:  # noqa: DOC502
         ValueError: If SegySpec requests header fields that do not exist in MDIO headers.
     """
-    target_names, target_dtype = _resolve_projected_header_dtype(headers.dtype, segy_spec)
+    target_names, target_dtype = resolve_projected_header_dtype(headers.dtype, segy_spec)
 
     # Don't actually project if the dtype is already the same as the target dtype.
     if headers.dtype == target_dtype:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
@@ -10,8 +11,8 @@ from tqdm.dask import TqdmCallback
 
 from mdio.api.io import _normalize_path
 from mdio.api.io import open_mdio
-from mdio.constants import OBSTORE_CLIENT
 from mdio.core.config import MDIOSettings
+from mdio.segy._obstore import validate_obstore_client
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy.blocked_io import to_segy
 from mdio.segy.creation import concat_files
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 
     from segy.schema import SegySpec
     from upath import UPath
+
+logger = logging.getLogger(__name__)
 
 
 def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
@@ -82,17 +85,21 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
 
     input_path = _normalize_path(input_path)
     output_path = _normalize_path(output_path)
-    validate_local_output_path(output_path)
+    local_output_path = validate_local_output_path(output_path)
 
     dask_client: distributed.Client | None = None
     if isinstance(client, str):
-        if client != OBSTORE_CLIENT:
-            msg = f"Unsupported client {client!r}. Expected None, {OBSTORE_CLIENT!r}, or a Dask distributed.Client."
-            raise ValueError(msg)
-        if try_export_sharded_to_segy(
+        validate_obstore_client(client)
+        if local_output_path is None:
+            logger.warning(
+                "Direct 'obstore' SEG-Y export currently targets local output paths (got protocol %r); "
+                "falling back to standard fsspec/Dask export.",
+                output_path.protocol,
+            )
+        elif try_export_sharded_to_segy(
             segy_spec=segy_spec,
             input_path=input_path,
-            output_path=output_path,
+            output_path=local_output_path,
             selection_mask=selection_mask,
         ):
             return

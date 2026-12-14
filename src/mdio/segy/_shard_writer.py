@@ -25,9 +25,9 @@ from typing import Any
 
 import numpy as np
 
+from mdio.segy._obstore import OBSTORE_ERRORS
 from mdio.segy._obstore import get_obstore_loop
 from mdio.segy._obstore import obstore
-from mdio.segy._obstore import obstore_available
 from mdio.segy._obstore import require_obstore
 from mdio.segy._obstore import resolve_obstore
 
@@ -195,12 +195,9 @@ class ShardLayout:
     @classmethod
     def try_from_array(cls, data_array: zarr_Array[Any], *, read_only: bool = False) -> ShardLayout | None:
         """Like :meth:`from_array`, but logs a warning and returns ``None`` on store/config errors."""
-        obstore_error: tuple[type[BaseException], ...] = (
-            (TypeError, obstore.exceptions.BaseError) if obstore_available() else (TypeError,)
-        )
         try:
             return cls.from_array(data_array, read_only=read_only)
-        except obstore_error as exc:
+        except OBSTORE_ERRORS as exc:
             logger.warning(
                 "Could not initialize obstore for sharded array %r (%s); falling back to standard fsspec path.",
                 data_array.name,
