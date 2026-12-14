@@ -23,6 +23,7 @@ from mdio import segy_to_mdio
 from mdio.builder.template_registry import TemplateRegistry
 from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy import _shard_exporter
+from mdio.segy import _shard_writer
 from mdio.segy._shard_exporter import _build_shard_tasks
 from mdio.segy._shard_exporter import _plan_export
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
@@ -952,8 +953,8 @@ class TestShardedExportContracts:
 
         caplog.clear()
         with (
-            patch.object(_shard_exporter, "_ZARR_INTERNALS_AVAILABLE", False),
-            caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"),
+            patch.object(_shard_writer, "_ZARR_INTERNALS_AVAILABLE", False),
+            caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"),
         ):
             assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / "no_zarr_internals.sgy"))
         assert "internals unavailable" in caplog.text

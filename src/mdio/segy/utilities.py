@@ -91,15 +91,24 @@ def _resolve_projected_header_dtype(
     return target_names, target_dtype
 
 
+def _project_fields(
+    arr: NDArray[Any],
+    target_names: list[str],
+    target_dtype: np.dtype[Any],
+) -> NDArray[Any]:
+    """Copy ``target_names`` from structured array ``arr`` into a packed ``target_dtype`` array."""
+    out = np.empty(arr.shape, dtype=target_dtype)
+    for name in target_names:
+        out[name] = arr[name]
+    return out
+
+
 def project_headers_array(headers: NDArray[Any], segy_spec: SegySpec) -> NDArray[Any]:
     """Project a NumPy structured array of MDIO trace headers onto ``segy_spec`` layout."""
     target_names, target_dtype = _resolve_projected_header_dtype(headers.dtype, segy_spec)
     if headers.dtype == target_dtype:
         return headers
-    out = np.empty(headers.shape, dtype=target_dtype)
-    for name in target_names:
-        out[name] = headers[name]
-    return out
+    return _project_fields(headers, target_names, target_dtype)
 
 
 def project_headers_to_segy_spec(headers: DaskArray, segy_spec: SegySpec) -> DaskArray:
@@ -126,13 +135,12 @@ def project_headers_to_segy_spec(headers: DaskArray, segy_spec: SegySpec) -> Das
     if headers.dtype == target_dtype:
         return headers
 
-    def _project_block(block: NDArray) -> NDArray:
-        out = np.empty(block.shape, dtype=target_dtype)
-        for name in target_names:
-            out[name] = block[name]
-        return out
-
-    return headers.map_blocks(_project_block, dtype=target_dtype)
+    return headers.map_blocks(
+        _project_fields,
+        target_names=target_names,
+        target_dtype=target_dtype,
+        dtype=target_dtype,
+    )
 
 
 def find_trailing_ones_index(dim_blocks: tuple[int, ...]) -> int:

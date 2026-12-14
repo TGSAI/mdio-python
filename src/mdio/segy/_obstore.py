@@ -20,7 +20,7 @@ from mdio.constants import OBSTORE_CLIENT
 from mdio.segy.file import _stop_asyncio_loop
 
 try:
-    import obstore as obstore
+    import obstore as obstore  # noqa: PLC0414 - explicit re-export for mypy strict mode
     import obstore.store as obstore_store
 
     _OBSTORE_AVAILABLE = True
@@ -69,9 +69,14 @@ def require_obstore() -> None:
 def validate_obstore_client(client: object) -> None:
     """Validate an optional ``client`` selector and ensure ``obstore`` is installed when requested.
 
+    Delegates to :func:`require_obstore` when ``client == "obstore"`` (raising ``ImportError`` if
+    the optional dependency is missing).
+
+    Args:
+        client: Requested storage client (``None`` or ``"obstore"``).
+
     Raises:
         ValueError: If ``client`` is neither ``None`` nor ``"obstore"``.
-        ImportError: If ``client="obstore"`` is requested without ``obstore`` installed.
     """
     if client is not None and client != OBSTORE_CLIENT:
         msg = f"Unsupported client {client!r}. Expected None or {OBSTORE_CLIENT!r}."
@@ -341,9 +346,9 @@ def _obstore_from_fsspec(store: ZarrFsspecStore, *, mkdir: bool = True) -> Objec
         msg = "fsspec MemoryFileSystem cannot be shared with obstore; use Zarr ObjectStore(MemoryStore()) instead."
         raise TypeError(msg)
 
-    if "gs" in protocols or "gcs" in protocols:
+    if _GCS_SCHEMES.intersection(protocols):
         scheme = "gs"
-    elif "s3" in protocols or "s3a" in protocols:
+    elif _S3_SCHEMES.intersection(protocols):
         scheme = "s3"
     else:
         scheme = protocols[0]

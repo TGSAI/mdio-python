@@ -125,6 +125,14 @@ def _get_zarr_chunks(var: Variable, all_named_dims: dict[str, NamedDimension]) -
     return _get_zarr_shape(var, all_named_dims=all_named_dims)
 
 
+def validate_zarr_v3_for_sharding(variable_name: str, zarr_format: int | None = None) -> None:
+    """Raise ``ValueError`` if Zarr v3 sharding is requested while Zarr v2 is configured."""
+    resolved_format = zarr.config.get("default_zarr_format") if zarr_format is None else zarr_format
+    if resolved_format == ZarrFormat.V2:
+        msg = f"Variable {variable_name!r} requests Zarr v3 sharding, but the configured store format is v2."
+        raise ValueError(msg)
+
+
 def _get_zarr_shards(var: Variable) -> tuple[int, ...] | None:
     """Get the shard (storage-object) shape for a variable, or None when it isn't sharded."""
     if (
@@ -196,7 +204,7 @@ def _build_data_array(v: Variable, all_named_dims: dict[str, NamedDimension]) ->
     Returns:
         Configured Xarray DataArray with lazy Dask backing and Zarr encoding.
 
-    Raises:
+    Raises:  # noqa: DOC502
         ValueError: If the variable requests Zarr v3 sharding while Zarr v2 is configured.
     """
     shape = _get_zarr_shape(v, all_named_dims=all_named_dims)
@@ -232,9 +240,7 @@ def _build_data_array(v: Variable, all_named_dims: dict[str, NamedDimension]) ->
     }
 
     if shards is not None:
-        if zarr_format == ZarrFormat.V2:
-            msg = f"Variable {v.name!r} requests Zarr v3 sharding, but the configured store format is v2."
-            raise ValueError(msg)
+        validate_zarr_v3_for_sharding(v.name, zarr_format=zarr_format)
         encoding["shards"] = shards
 
     compressor_encodings = _compressor_to_encoding(v.compressor)

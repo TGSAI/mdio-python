@@ -160,7 +160,7 @@ class RegularChunkGrid(CamelCaseStrictModel):
     ) -> RegularChunkGrid:
         """Build a validated :class:`RegularChunkGrid` with ``-1`` placeholders resolved against ``sizes``."""
         resolved_chunks = resolve_chunk_shape(chunk_shape, sizes)
-        validate_chunk_and_shard_shapes(resolved_chunks, None, allow_placeholder=False)
+        validate_shape(resolved_chunks, "chunk_shape", allow_placeholder=False)
         resolved_shards = _resolve_shard_shape(shard_shape, resolved_chunks, sizes)
         return cls(configuration=RegularChunkShape(chunk_shape=resolved_chunks, shard_shape=resolved_shards))
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from shutil import copyfileobj
 from typing import TYPE_CHECKING
+from typing import cast
 
 import numpy as np
 from segy.factory import SegyFactory
@@ -23,10 +24,13 @@ from mdio.segy.text_header import sanitize_text_header
 from mdio.segy.text_header import validate_text_header
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import xarray as xr
     from numpy.typing import NDArray
     from segy.schema import SegySpec
     from upath import UPath
+    from zarr import Group as zarr_Group
 
 
 logger = logging.getLogger(__name__)
@@ -107,6 +111,44 @@ def make_segy_factory(spec: SegySpec, binary_header: dict[str, int]) -> SegyFact
     )
 
 
+def prepare_segy_file_headers(
+    store: xr.Dataset | zarr_Group,
+    segy_spec: SegySpec,
+) -> tuple[SegyFactory, dict[str, int], bytes, bytes]:
+    """Validate and serialize MDIO SEG-Y textual and binary file headers for export.
+
+    Args:
+        store: Opened MDIO dataset or Zarr group containing ``segy_file_header``.
+        segy_spec: Target SEG-Y specification for export.
+
+    Returns:
+        Tuple of ``(factory, binary_header, text_header_bytes, binary_header_bytes)``.
+
+    Raises:
+        MDIOMissingVariableError: If ``segy_file_header`` is missing from ``store``.
+    """
+    if "segy_file_header" not in store:
+        msg = (
+            "MDIO does not contain SEG-Y file headers to write to output. "
+            "Call mdio.update_segy_file_headers(...) to add textHeader and binaryHeader."
+        )
+        raise MDIOMissingVariableError(msg)
+
+    file_header = store["segy_file_header"]
+    text_header = _ensure_exportable_text_header(cast("str", file_header.attrs["textHeader"]))
+    binary_header = _prepare_export_revision(
+        segy_spec,
+        dict(cast("Mapping[str, int]", file_header.attrs["binaryHeader"])),
+    )
+    factory = make_segy_factory(spec=segy_spec, binary_header=binary_header)
+    return (
+        factory,
+        binary_header,
+        factory.create_textual_header(text_header),
+        factory.create_binary_header(binary_header),
+    )
+
+
 def mdio_spec_to_segy(
     segy_spec: SegySpec,
     input_path: UPath,
@@ -132,7 +174,7 @@ def mdio_spec_to_segy(
     Returns:
         Opened Xarray Dataset for MDIO file and SegyFactory
 
-    Raises:
+    Raises:  # noqa: DOC502
         MDIOMissingVariableError: If MDIO file does not contain SEG-Y headers.
     """
     # NOTE: the warning analysis and the reason for its suppression are here:
@@ -142,22 +184,7 @@ def mdio_spec_to_segy(
         warnings.filterwarnings("ignore", message=warn, category=UserWarning)
         dataset = open_mdio(input_path, chunks=new_chunks)
 
-    if "segy_file_header" not in dataset:
-        msg = (
-            "MDIO does not contain SEG-Y file headers to write to output. "
-            "Call mdio.update_segy_file_headers(...) to add textHeader and binaryHeader."
-        )
-        raise MDIOMissingVariableError(msg)
-
-    file_header = dataset["segy_file_header"]
-    text_header = file_header.attrs["textHeader"]
-    binary_header = _prepare_export_revision(segy_spec, file_header.attrs["binaryHeader"])
-
-    factory = make_segy_factory(spec=segy_spec, binary_header=binary_header)
-
-    text_header = _ensure_exportable_text_header(text_header)
-    text_header_bytes = factory.create_textual_header(text_header)
-    binary_header_bytes = factory.create_binary_header(binary_header)
+    factory, _, text_header_bytes, binary_header_bytes = prepare_segy_file_headers(dataset, segy_spec)
 
     with output_path.open(mode="wb") as fp:
         fp.write(text_header_bytes)

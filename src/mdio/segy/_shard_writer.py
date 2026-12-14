@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import Self
 
+    from numpy.typing import NDArray
     from obstore import AsyncWritableFile
     from obstore.store import ObjectStore
     from zarr import Array as zarr_Array
@@ -207,6 +208,25 @@ class ShardLayout:
             )
             return None
 
+    def column_paths(self, shard_spatial: tuple[int, ...], n_samples: int) -> list[str]:
+        """Return object-store keys for all time shards in one spatial shard column."""
+        n_time_shards = -(-n_samples // self.shard_shape[-1])
+        prefix = self.key_prefix
+        return [
+            f"{prefix}/{chunk_key}" if prefix else chunk_key
+            for chunk_key in (self.metadata.encode_chunk_key((*shard_spatial, t)) for t in range(n_time_shards))
+        ]
+
+    def decode_index(self, raw: bytes) -> NDArray[np.uint64]:
+        """Decode raw trailing shard index bytes into an ``(*chunks_per_shard, 2)`` array."""
+        buf = self.index_spec.prototype.buffer.from_bytes(raw)
+        return self.index_transform.decode_chunk(buf, self.index_spec).as_numpy_array()
+
+    def decode_chunk(self, raw: bytes) -> NDArray[Any]:
+        """Decode one compressed inner chunk from raw shard bytes."""
+        buf = self.chunk_spec.prototype.buffer.from_bytes(raw)
+        return self.inner_transform.decode_chunk(buf, self.chunk_spec).as_numpy_array()
+
 
 async def _write_chunk_async(writer: AsyncWritableFile, payload: bytearray) -> None:
     """Stream one spatial block's encoded inner chunks into an open ``obstore`` writer."""
@@ -254,12 +274,8 @@ class ShardColumn:
         self._n_samples = n_samples
         self._chunk = np.empty(layout.chunk_shape, dtype=layout.dtype)
         shard_spatial = tuple(s.start // d for s, d in zip(spatial_slices, layout.shard_shape[:-1], strict=True))
-        n_time_shards = -(-n_samples // layout.shard_shape[-1])
-        prefix = layout.key_prefix
-        self._paths = [
-            f"{prefix}/{chunk_key}" if prefix else chunk_key
-            for chunk_key in (layout.metadata.encode_chunk_key((*shard_spatial, t)) for t in range(n_time_shards))
-        ]
+        self._paths = layout.column_paths(shard_spatial, n_samples)
+        n_time_shards = len(self._paths)
         self._writers: list[AsyncWritableFile | None] = [None] * n_time_shards
         self._offsets: list[int] = [0] * n_time_shards
         self._indices: list[np.ndarray | None] = [

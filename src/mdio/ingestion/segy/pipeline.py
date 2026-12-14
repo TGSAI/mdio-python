@@ -6,12 +6,11 @@ import logging
 from typing import TYPE_CHECKING
 
 import numpy as np
-import zarr
 from segy.config import SegyFileSettings
 
 from mdio.api.io import _normalize_path
+from mdio.builder.xarray_builder import validate_zarr_v3_for_sharding
 from mdio.constants import OBSTORE_CLIENT
-from mdio.constants import ZarrFormat
 from mdio.converters.exceptions import GridTraceCountError
 from mdio.core.grid import Grid
 from mdio.ingestion.dataset_factory import build_mdio_dataset
@@ -125,12 +124,8 @@ def _validate_ingest_schema(
     client: Literal["obstore"] | None,
 ) -> Literal["obstore"] | None:
     """Fail fast on schema/store mismatches before scanning SEG-Y headers."""
-    if schema.shard_shape is not None and zarr.config.get("default_zarr_format") == ZarrFormat.V2:
-        msg = (
-            f"Variable {schema.default_variable_name!r} requests Zarr v3 sharding, "
-            "but the configured store format is v2."
-        )
-        raise ValueError(msg)
+    if schema.shard_shape is not None:
+        validate_zarr_v3_for_sharding(schema.default_variable_name)
     if client == OBSTORE_CLIENT and schema.shard_shape is None:
         logger.warning(
             "Experimental 'obstore' ingestion is not yet supported for unsharded arrays "

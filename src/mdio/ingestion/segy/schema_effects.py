@@ -18,13 +18,14 @@ from mdio.ingestion.schema.models import SchemaEffect
 _TRACE_DIM = "trace"
 
 
-def _reshape_axes(
+def _reshape_schema(
     schema: ResolvedSchema,
     *,
     drop_names: set[str],
     trace_size: int | None,
-) -> tuple[list[DimensionSpec], tuple[int, ...], tuple[int, ...] | None]:
-    """Compute reshaped dimensions, chunk_shape, and optional shard_shape in one pass.
+    coordinates: list[CoordinateSpec] | None = None,
+) -> ResolvedSchema:
+    """Rebuild and re-validate ``schema`` with reshaped dimensions, chunk_shape, and optional shard_shape.
 
     When ``trace_size`` is provided, inserts a calculated ``trace`` spatial dimension with that
     chunk (and, if sharded, shard) extent before the non-spatial dimensions.
@@ -38,10 +39,16 @@ def _reshape_axes(
         return (*head, trace_size, *tail) if trace_size is not None else (*head, *tail)
 
     inserted = [DimensionSpec(name=_TRACE_DIM, is_spatial=True, is_calculated=True)] if trace_size is not None else []
-    dimensions = [schema.dimensions[i] for i in kept_spatial] + inserted + [schema.dimensions[i] for i in non_spatial]
-    chunk_shape = _project(schema.chunk_shape)
-    shard_shape = _project(schema.shard_shape) if schema.shard_shape is not None else None
-    return dimensions, chunk_shape, shard_shape
+    update: dict[str, object] = {
+        "dimensions": [schema.dimensions[i] for i in kept_spatial]
+        + inserted
+        + [schema.dimensions[i] for i in non_spatial],
+        "chunk_shape": _project(schema.chunk_shape),
+        "shard_shape": _project(schema.shard_shape) if schema.shard_shape is not None else None,
+    }
+    if coordinates is not None:
+        update["coordinates"] = coordinates
+    return ResolvedSchema.model_validate(schema.model_copy(update=update).model_dump())
 
 
 class InsertTraceDimEffect(SchemaEffect):
@@ -56,20 +63,7 @@ class InsertTraceDimEffect(SchemaEffect):
 
     def apply(self, schema: ResolvedSchema) -> ResolvedSchema:
         """Insert the trace dimension and its chunk before the vertical dimension."""
-        new_dimensions, new_chunk_shape, new_shard_shape = _reshape_axes(
-            schema,
-            drop_names=set(),
-            trace_size=self.chunksize,
-        )
-        return ResolvedSchema.model_validate(
-            schema.model_copy(
-                update={
-                    "dimensions": new_dimensions,
-                    "chunk_shape": new_chunk_shape,
-                    "shard_shape": new_shard_shape,
-                }
-            ).model_dump()
-        )
+        return _reshape_schema(schema, drop_names=set(), trace_size=self.chunksize)
 
 
 class CollapseToTraceEffect(SchemaEffect):
@@ -102,22 +96,12 @@ class CollapseToTraceEffect(SchemaEffect):
             msg = "chunksize must be provided when collapsing spatial dimensions into 'trace'."
             raise ValueError(msg)
 
-        new_dimensions, new_chunk_shape, new_shard_shape = _reshape_axes(
+        new_coordinates = self._rewrite_coordinates(schema, collapse, collapse_set, replaced_count)
+        return _reshape_schema(
             schema,
             drop_names=collapse_set,
             trace_size=self.chunksize if replaced_count > 0 else None,
-        )
-        new_coordinates = self._rewrite_coordinates(schema, collapse, collapse_set, replaced_count)
-
-        return ResolvedSchema.model_validate(
-            schema.model_copy(
-                update={
-                    "dimensions": new_dimensions,
-                    "coordinates": new_coordinates,
-                    "chunk_shape": new_chunk_shape,
-                    "shard_shape": new_shard_shape,
-                }
-            ).model_dump()
+            coordinates=new_coordinates,
         )
 
     @staticmethod
