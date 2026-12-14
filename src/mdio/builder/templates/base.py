@@ -321,7 +321,7 @@ class AbstractDatasetTemplate(ABC):
     @full_chunk_shape.setter
     def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
         """Sets the chunk shape for the variables."""
-        validate_shape(shape, "chunk_shape", expected_ndim=len(self._dim_names), allow_placeholder=True)
+        validate_shape(shape, "chunk_shape", expected_ndim=len(self._dim_names))
         self._var_chunk_shape = shape
 
     @property
@@ -341,7 +341,7 @@ class AbstractDatasetTemplate(ABC):
         if shape is None:
             self._var_shard_shape = None
             return
-        validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names), allow_placeholder=True)
+        validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names))
         self._var_shard_shape = shape
 
     @property

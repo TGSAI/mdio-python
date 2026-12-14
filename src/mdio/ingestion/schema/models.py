@@ -11,7 +11,8 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
-from mdio.builder.schemas.chunk_grid import validate_chunk_and_shard_shapes
+from mdio.builder.schemas.chunk_grid import validate_shape
+from mdio.builder.schemas.chunk_grid import validate_shard_alignment
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.templates.types import CoordinateSpec  # noqa: TC001  (pydantic needs this at runtime)
 
@@ -63,12 +64,11 @@ class ResolvedSchema(BaseModel):
     @model_validator(mode="after")
     def _validate_shapes(self) -> ResolvedSchema:
         """Fail fast on invalid chunk or shard shapes before scanning input data."""
-        validate_chunk_and_shard_shapes(
-            self.chunk_shape,
-            self.shard_shape,
-            expected_ndim=len(self.dimensions),
-            allow_placeholder=True,
-        )
+        ndim = len(self.dimensions)
+        validate_shape(self.chunk_shape, "chunk_shape", expected_ndim=ndim)
+        if self.shard_shape is not None:
+            validate_shape(self.shard_shape, "shard_shape", expected_ndim=ndim)
+            validate_shard_alignment(self.chunk_shape, self.shard_shape)
         return self
 
     def required_fields(self) -> set[str]:

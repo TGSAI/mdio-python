@@ -364,6 +364,11 @@ def test_regular_chunk_shape_shard_schema_and_validation() -> None:
     regular_props = json_schema["$defs"]["RegularChunkShape"]["properties"]
     assert "shardShape" in regular_props
 
+    # Shard equal to chunk (1 chunk per shard) is valid; smaller than chunk is rejected.
+    assert RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(4, 4, 8)).shard_shape == (4, 4, 8)
+    with pytest.raises(ValueError, match="positive integer multiple"):
+        RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(2, 4, 8))
+
     with pytest.raises(ValueError, match="must match the rank"):
         RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(8, 8))
 

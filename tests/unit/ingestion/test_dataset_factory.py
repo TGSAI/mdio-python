@@ -96,7 +96,7 @@ class TestBuildMdioDataset:
         [
             ((4, 6), "must match the rank"),
             ((3, 6, 4), "positive integer multiple"),
-            ((4, 0, 8), "must contain positive integers"),
+            ((4, 0, 8), "greater than 0"),
         ],
     )
     def test_rejects_invalid_shards(
