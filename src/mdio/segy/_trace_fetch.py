@@ -10,56 +10,104 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 
 import numpy as np
 from segy.arrays import HeaderArray
 
 if TYPE_CHECKING:
+    from collections.abc import Buffer
+    from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
+    from numpy.typing import NDArray
     from segy import SegyFile
+
+    type _RangeBufferReader = Callable[[list[int], list[int]], Sequence[Buffer]]
+
 
 # One range request is at most 8 MiB of whole traces.
 FETCH_REQUEST_BYTES = 8 * 1024**2
-# Peak raw-blob byte budget per `fs.cat_ranges` batch (64 MiB). Packing runs by byte budget keeps
+# Peak raw-blob byte budget per range-read batch (64 MiB). Packing runs by byte budget keeps
 # contiguous 8 MiB reads at 8 concurrent requests while letting smaller non-contiguous runs
-# pipeline together inside async filesystems (e.g. s3fs) without extra round-trip barriers.
+# pipeline together inside async filesystems (e.g. s3fs) or direct range readers without extra
+# round-trip barriers.
 FETCH_BATCH_BYTES = 8 * FETCH_REQUEST_BYTES
+
+
+def _resolve_range_reader(segy_file: SegyFile) -> _RangeBufferReader:
+    """Resolve the byte-range reader for ``segy_file`` with optional direct buffer support."""
+    direct = getattr(segy_file, "read_range_buffers", None)
+    if callable(direct):
+        return cast("_RangeBufferReader", direct)
+
+    # Narrow compatibility with experimental segy builds that attach StorageBackend on `_storage`.
+    storage = getattr(segy_file, "_storage", None)
+    compat = getattr(storage, "read_range_buffers", None)
+    if callable(compat):
+        return cast("_RangeBufferReader", compat)
+
+    # Released segy versions have no range hook. MDIO's wrapper binds one
+    # lazily when the caller selected client="obstore".
+    reader = getattr(segy_file, "obstore_reader", None)
+    if callable(reader):
+        return cast("_RangeBufferReader", reader)
+
+    def _fsspec_read_ranges(starts: list[int], ends: list[int]) -> Sequence[Buffer]:
+        blobs: list[bytes] = segy_file.fs.cat_ranges(
+            [segy_file.url] * len(starts),
+            starts,
+            ends,
+            on_error="raise",
+        )
+        return blobs
+
+    return _fsspec_read_ranges
+
+
+type _TraceRun = tuple[int, int, int]  # output row, first trace on disk, trace count
+
+
+def _batch_runs(runs: list[_TraceRun], itemsize: int) -> Iterator[list[_TraceRun]]:
+    start = 0
+    batch_bytes = 0
+    for i, (_, _, count) in enumerate(runs):
+        run_bytes = count * itemsize
+        if i > start and batch_bytes + run_bytes > FETCH_BATCH_BYTES:
+            yield runs[start:i]
+            start = i
+            batch_bytes = 0
+        batch_bytes += run_bytes
+    if start < len(runs):
+        yield runs[start:]
 
 
 def _iter_fetched_runs(
     segy_file: SegyFile,
-    runs: list[tuple[int, int, int]],
+    runs: list[_TraceRun],
     itemsize: int,
-    max_bytes: int = FETCH_BATCH_BYTES,
-) -> Iterator[tuple[int, int, bytes]]:
-    """Fetch ``(row, first_trace, count)`` runs in byte-bounded ``cat_ranges`` batches."""
+) -> Iterator[tuple[int, int, NDArray[np.uint8]]]:
+    """Fetch ``(row, first_trace, count)`` runs in byte-bounded range-read batches."""
     trace_offset = int(segy_file.spec.trace.offset or 0)
-    batches: list[list[tuple[int, int, int]]] = []
-    batch: list[tuple[int, int, int]] = []
-    batch_bytes = 0
-    for run in runs:
-        run_bytes = run[2] * itemsize
-        if batch and batch_bytes + run_bytes > max_bytes:
-            batches.append(batch)
-            batch = [run]
-            batch_bytes = run_bytes
-        else:
-            batch.append(run)
-            batch_bytes += run_bytes
-    if batch:
-        batches.append(batch)
-
-    for current_batch in batches:
+    read_ranges = _resolve_range_reader(segy_file)
+    for current_batch in _batch_runs(runs, itemsize):
         starts = [trace_offset + first_trace * itemsize for _, first_trace, _ in current_batch]
         ends = [start + count * itemsize for start, (_, _, count) in zip(starts, current_batch, strict=True)]
-        blobs: list[bytes] = segy_file.fs.cat_ranges([segy_file.url] * len(starts), starts, ends, on_error="raise")
+        blobs = read_ranges(starts, ends)
+        if len(blobs) != len(current_batch):
+            msg = (
+                f"Mismatched range count from {segy_file.url}: expected {len(current_batch)} buffers, got {len(blobs)}."
+            )
+            raise OSError(msg)
         for (row, _, count), blob in zip(current_batch, blobs, strict=True):
             expected = count * itemsize
-            if len(blob) != expected:
-                msg = f"Short read from {segy_file.url}: expected {expected} bytes, got {len(blob)}."
+            raw = np.frombuffer(blob, dtype=np.uint8)
+            if raw.size != expected:
+                kind = "Short read" if raw.size < expected else "Overlong read"
+                msg = f"{kind} from {segy_file.url}: expected {expected} bytes, got {raw.size}."
                 raise OSError(msg)
-            yield row, count, blob
+            yield row, count, raw
         del blobs
 
 
@@ -90,8 +138,8 @@ def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> He
 
     Preserves cloud-native contiguous ~8 MiB range reads while bounding raw resident memory to
     one batch (``FETCH_BATCH_BYTES``) and avoiding full-block concatenation, fancy-index copies,
-    and throwaway sample decoding. Raises ``OSError`` via :func:`_iter_fetched_runs` on short
-    reads.
+    and throwaway sample decoding. Raises ``OSError`` via :func:`_iter_fetched_runs` on short or
+    mismatched reads.
 
     Args:
         segy_file: Open SEG-Y file.
@@ -127,8 +175,8 @@ def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> He
     step = max(1, FETCH_REQUEST_BYTES // itemsize)
     runs = [(row, start_idx + row, min(step, n_traces - row)) for row in range(0, n_traces, step)]
 
-    for row, count, blob in _iter_fetched_runs(segy_file, runs, itemsize):
-        raw_traces = np.frombuffer(blob, dtype=np.uint8).reshape(count, itemsize)
+    for row, count, raw in _iter_fetched_runs(segy_file, runs, itemsize):
+        raw_traces = raw.reshape(count, itemsize)
         header_bytes[row : row + count] = raw_traces[:, header_offset : header_offset + header_itemsize]
 
     decoded = segy_file.accessors.header_decode_pipeline.apply(headers)
@@ -144,10 +192,11 @@ def fetch_traces(
     """Fetch and decode traces into one preallocated array in ascending file order.
 
     Contiguous trace indexes are coalesced into bounded byte ranges and read via
-    ``fs.cat_ranges`` (which executes batches concurrently on async cloud filesystems).
-    When the decoded dtype keeps the same itemsize as the raw SEG-Y trace dtype, decoding
-    happens in place; widening transforms fall back to a dedicated output buffer. Raises
-    ``OSError`` via :func:`_iter_fetched_runs` on short reads.
+    ``read_range_buffers`` when available, falling back to ``fs.cat_ranges`` (which executes
+    batches concurrently on async cloud filesystems). When the decoded dtype keeps the same
+    itemsize as the raw SEG-Y trace dtype, decoding happens in place; widening transforms fall
+    back to a dedicated output buffer. Raises ``OSError`` via :func:`_iter_fetched_runs` on short
+    or mismatched reads.
 
     Args:
         segy_file: Open SEG-Y file.
@@ -190,11 +239,11 @@ def fetch_traces(
     decoded_dtype: np.dtype[Any] = trace_dtype
     out_traces: np.ndarray | None = None
 
-    for row, count, blob in _iter_fetched_runs(segy_file, runs, itemsize):
+    for row, count, raw in _iter_fetched_runs(segy_file, runs, itemsize):
         rows = slice(row, row + count)
         # Copy through a byte view: structured assignment skips unnamed header bytes, so raw
         # headers would otherwise carry uninitialized padding.
-        trace_bytes[row * itemsize : (row + count) * itemsize] = np.frombuffer(blob, dtype=np.uint8)
+        trace_bytes[row * itemsize : (row + count) * itemsize] = raw
         if raw_headers is not None:
             raw_headers[rows] = traces[rows]["header"].view(raw_headers.dtype)
         decoded = pipeline.apply(traces[rows])

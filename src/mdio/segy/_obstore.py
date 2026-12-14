@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
 import json
 import logging
-import os
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import cast
 from urllib.parse import quote
 
 from zarr.storage import FsspecStore as ZarrFsspecStore
@@ -18,7 +16,7 @@ from zarr.storage import LocalStore as ZarrLocalStore
 from zarr.storage import ObjectStore as ZarrObjectStore
 
 from mdio.constants import OBSTORE_CLIENT
-from mdio.segy.file import _stop_asyncio_loop
+from mdio.segy._async import start_async_loop
 
 try:
     import obstore as obstore  # noqa: PLC0414 - explicit re-export for mypy strict mode
@@ -33,6 +31,10 @@ except ImportError:
     _OBSTORE_AVAILABLE = False
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fsspec import AbstractFileSystem
+    from obstore import Bytes
     from obstore.store import ObjectStore
     from zarr.storage import StorePath
 
@@ -41,7 +43,36 @@ logger = logging.getLogger(__name__)
 _S3_SCHEMES = frozenset({"s3", "s3a"})
 _GCS_SCHEMES = frozenset({"gs", "gcs"})
 _AZURE_SCHEMES = frozenset({"az", "azure", "abfs", "abfss", "adl"})
-_GCS_ADC_TOKENS = frozenset({"google_default", "cloud", "cache"})
+# fsspec file caching and loop settings do not apply to direct byte-range requests.
+_COMMON_OPTIONS = {
+    "anon",
+    "endpoint_url",
+    "client_kwargs",
+    "asynchronous",
+    "loop",
+    "skip_instance_cache",
+    "default_block_size",
+    "default_cache_type",
+}
+_S3_OPTIONS = {
+    "key",
+    "secret",
+    "token",
+    "region_name",
+    "requester_pays",
+    "s3_additional_kwargs",
+    "config_kwargs",
+    "use_ssl",
+}
+_S3_CLIENT_OPTIONS = {
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "region_name",
+    "use_ssl",
+    "verify",
+}
+_AZURE_OPTIONS = {"account_name", "account_key", "tenant_id", "client_id", "client_secret", "sas_token", "use_emulator"}
 
 _S3_ADDITIONAL_KEY_MAP: dict[str, str] = {
     "ServerSideEncryption": "server_side_encryption",
@@ -69,8 +100,7 @@ def require_obstore() -> None:
 def warn_unsharded_obstore_fallback(operation: str, fallback: str) -> None:
     """Log the standard warning when ``client='obstore'`` falls back on an unsharded array."""
     logger.warning(
-        "Experimental 'obstore' %s is not yet supported for unsharded arrays "
-        "(we are working on this implementation); falling back to standard %s.",
+        "Experimental 'obstore' %s is unsupported for unsharded arrays; falling back to standard %s.",
         operation,
         fallback,
     )
@@ -102,51 +132,17 @@ def get_obstore_loop() -> asyncio.AbstractEventLoop:
         return _obstore_loop
 
     with _loop_lock:
-        if _obstore_loop is not None and _obstore_loop.is_running():
-            return _obstore_loop
-        loop = asyncio.new_event_loop()
-        ready = threading.Event()
-
-        def _run() -> None:
-            asyncio.set_event_loop(loop)
-            loop.call_soon(ready.set)
-            loop.run_forever()
-
-        thread = threading.Thread(
-            target=_run,
-            name=f"mdio-obstore-{os.getpid()}",
-            daemon=True,
-        )
-        thread.start()
-        ready.wait()
-        atexit.register(_stop_asyncio_loop, loop, thread)
-        _obstore_loop = loop
-        return loop
+        if _obstore_loop is None or not _obstore_loop.is_running():
+            _obstore_loop = start_async_loop("obstore")
+        return _obstore_loop
 
 
-def _apply_endpoint_option(
-    storage_options: dict[str, Any],
-    client_opts: dict[str, Any],
-    *,
-    config: dict[str, Any],
-    client_options: dict[str, Any],
-    config_key: str,
-) -> None:
-    """Populate endpoint/base_url config and enable ``allow_http`` for plain HTTP endpoints."""
-    endpoint = storage_options.get("endpoint_url") or client_opts.get("endpoint_url")
-    if endpoint:
-        endpoint_str = str(endpoint)
-        config[config_key] = endpoint_str
-        if endpoint_str.lower().startswith("http://"):
-            client_options["allow_http"] = True
-
-
-def _reject_unsupported_options(options: dict[str, Any], label: str, keys: tuple[str, ...]) -> None:
-    """Raise ``TypeError`` if ``options`` specifies any option unsupported by ``obstore``."""
-    for key in keys:
-        if options.get(key):
-            msg = f"fsspec {label} storage option {key!r} is not supported by obstore."
-            raise TypeError(msg)
+def _check_options(options: dict[str, Any], allowed: set[str], label: str) -> None:
+    """Decline configurations we cannot faithfully translate, without logging values."""
+    unsupported = options.keys() - allowed
+    if unsupported:
+        msg = f"Unsupported fsspec {label} options for obstore: {sorted(unsupported)}."
+        raise TypeError(msg)
 
 
 def _apply_s3_additional_kwargs(additional: object, config: dict[str, Any]) -> None:
@@ -169,49 +165,45 @@ def _apply_s3_additional_kwargs(additional: object, config: dict[str, Any]) -> N
         raise TypeError(msg)
 
 
-def _apply_s3_config_kwargs(config_kwargs: object, config: dict[str, Any]) -> None:
-    """Translate supported ``config_kwargs`` or raise ``TypeError`` on unsupported keys."""
-    if not config_kwargs:
+def _apply_s3_config_kwargs(options: object, config: dict[str, Any], client: dict[str, Any]) -> None:
+    """Preserve S3 addressing and request budgets while using obstore's own retry policy."""
+    if not options:
         return
-    if not isinstance(config_kwargs, dict):
-        msg = f"Unsupported config_kwargs type for obstore: {type(config_kwargs).__name__}."
+    if not isinstance(options, dict):
+        msg = "Expected a dictionary of S3 config_kwargs."
         raise TypeError(msg)
-    for key, val in config_kwargs.items():
-        if key == "signature_version":
-            if not (isinstance(val, str) and val.lower() == "unsigned"):
-                msg = f"fsspec S3 config_kwargs signature_version={val!r} is not supported by obstore."
-                raise TypeError(msg)
-            config["skip_signature"] = True
-            continue
-        if key == "s3" and isinstance(val, dict):
-            for s3_key, s3_val in val.items():
-                if s3_key != "addressing_style" or s3_val not in ("virtual", "path"):
-                    msg = f"fsspec S3 config_kwargs['s3'][{s3_key!r}]={s3_val!r} is not supported by obstore."
-                    raise TypeError(msg)
-                config["virtual_hosted_style_request"] = s3_val == "virtual"
-            continue
-        msg = f"fsspec S3 config_kwargs option {key!r} is not supported by obstore."
-        raise TypeError(msg)
+    _check_options(options, {"signature_version", "s3", "connect_timeout", "read_timeout", "retries"}, "config_kwargs")
+    if "signature_version" in options:
+        if str(options["signature_version"]).lower() != "unsigned":
+            msg = "Unsupported S3 config_kwargs signature_version."
+            raise TypeError(msg)
+        config["skip_signature"] = True
+    if s3 := options.get("s3"):
+        if (
+            not isinstance(s3, dict)
+            or set(s3) != {"addressing_style"}
+            or s3["addressing_style"] not in ("path", "virtual")
+        ):
+            msg = "Unsupported S3 config_kwargs addressing options."
+            raise TypeError(msg)
+        config["virtual_hosted_style_request"] = s3["addressing_style"] == "virtual"
+    for key, target in (("connect_timeout", "connect_timeout"), ("read_timeout", "timeout")):
+        if key in options:
+            client[target] = f"{options[key]}s"
+    if retries := options.get("retries"):
+        if not isinstance(retries, dict) or retries.keys() - {"mode", "max_attempts"} or "max_attempts" not in retries:
+            msg = "Unsupported S3 config_kwargs retries."
+            raise TypeError(msg)
+        config["retry_config"] = {"max_retries": retries["max_attempts"]}
 
 
 def _translate_s3_options(
     storage_options: dict[str, Any],
     client_opts: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+    config: dict[str, Any],
+    client_options: dict[str, Any],
+) -> None:
     """Translate fsspec ``s3fs`` options into ``obstore`` S3 config and client options."""
-    _reject_unsupported_options(storage_options, "S3", ("profile", "session"))
-    _reject_unsupported_options(client_opts, "S3 client_kwargs", ("config", "proxies"))
-
-    config: dict[str, Any] = {}
-    client_options: dict[str, Any] = {}
-
-    _apply_endpoint_option(
-        storage_options,
-        client_opts,
-        config=config,
-        client_options=client_options,
-        config_key="endpoint",
-    )
     if storage_options.get("use_ssl") is False or client_opts.get("use_ssl") is False:
         client_options["allow_http"] = True
 
@@ -233,9 +225,8 @@ def _translate_s3_options(
         val = storage_options.get(fsspec_key) or client_opts.get(client_key)
         if val:
             config[obstore_key] = str(val)
-    for fsspec_flag, obstore_flag in (("anon", "skip_signature"), ("requester_pays", "request_payer")):
-        if storage_options.get(fsspec_flag):
-            config[obstore_flag] = True
+    if storage_options.get("requester_pays"):
+        config["request_payer"] = True
 
     token = storage_options.get("token")
     if token is None:
@@ -248,110 +239,68 @@ def _translate_s3_options(
             config["session_token"] = token
 
     _apply_s3_additional_kwargs(storage_options.get("s3_additional_kwargs"), config)
-    _apply_s3_config_kwargs(storage_options.get("config_kwargs"), config)
-
-    return config, client_options
+    _apply_s3_config_kwargs(storage_options.get("config_kwargs"), config, client_options)
 
 
-def _translate_gcs_options(
-    storage_options: dict[str, Any],
-    client_opts: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Translate fsspec ``gcsfs`` options into ``obstore`` GCS config and client options."""
-    _reject_unsupported_options(storage_options, "GCS", ("requester_pays", "user_project"))
-
-    config: dict[str, Any] = {}
-    client_options: dict[str, Any] = {}
-
-    _apply_endpoint_option(
-        storage_options,
-        client_opts,
-        config=config,
-        client_options=client_options,
-        config_key="base_url",
-    )
-    if storage_options.get("anon"):
+def _translate_gcs_token(token: object, config: dict[str, Any]) -> None:
+    if token is None or token == "google_default":  # noqa: S105
+        return
+    if token == "anon":  # noqa: S105
         config["skip_signature"] = True
-
-    token = storage_options.get("token")
-    if token is not None:
-        if token == "anon":  # noqa: S105 - GCS anonymous access sentinel, not a credential
-            config["skip_signature"] = True
-        elif isinstance(token, dict):
-            config["service_account_key"] = json.dumps(token)
-        elif isinstance(token, str):
-            if token and token not in _GCS_ADC_TOKENS:
-                config["service_account"] = token
-        else:
-            msg = f"Unsupported GCS token type for obstore: {type(token).__name__}."
-            raise TypeError(msg)
-
-    return config, client_options
+    elif isinstance(token, dict):
+        config["service_account_key"] = json.dumps(token)
+    elif isinstance(token, str) and token not in ("cloud", "cache", "browser"):
+        config["service_account"] = token
+    else:
+        msg = "Unsupported GCS token for obstore."
+        raise TypeError(msg)
 
 
-def _translate_azure_options(
-    storage_options: dict[str, Any],
-    client_opts: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Translate fsspec ``adlfs`` options into ``obstore`` Azure config and client options."""
-    _reject_unsupported_options(storage_options, "Azure", ("connection_string", "credential"))
-
-    config: dict[str, Any] = {}
-    client_options: dict[str, Any] = {}
-
-    _apply_endpoint_option(
-        storage_options,
-        client_opts,
-        config=config,
-        client_options=client_options,
-        config_key="endpoint",
-    )
-    if storage_options.get("anon"):
-        config["skip_signature"] = True
-    if storage_options.get("use_emulator"):
-        config["use_emulator"] = True
-
-    for fsspec_key, obstore_key in (
-        ("account_name", "account_name"),
-        ("account_key", "account_key"),
-        ("sas_token", "sas_key"),
-        ("tenant_id", "tenant_id"),
-        ("client_id", "client_id"),
-        ("client_secret", "client_secret"),
-    ):
-        val = storage_options.get(fsspec_key)
-        if val:
-            config[obstore_key] = str(val)
-
-    return config, client_options
-
-
-def _fsspec_options_to_obstore_config(
-    storage_options: dict[str, Any] | None,
-    *,
-    scheme: str = "s3",
-) -> tuple[dict[str, Any], dict[str, Any]]:
+def _store_options(scheme: str, storage_options: dict[str, Any]) -> dict[str, Any]:
     """Translate common fsspec storage options to ``obstore.store.from_url`` config & client options."""
     if not storage_options:
-        return {}, {}
-    client_kwargs = storage_options.get("client_kwargs")
-    client_opts = client_kwargs if isinstance(client_kwargs, dict) else {}
+        return {}
+    client_opts = storage_options.get("client_kwargs") or {}
+    if not isinstance(client_opts, dict):
+        msg = "Expected a dictionary of fsspec client_kwargs."
+        raise TypeError(msg)
+    allowed = {"endpoint_url"}
+    if scheme in _S3_SCHEMES:
+        allowed.update(_S3_CLIENT_OPTIONS)
+    _check_options(client_opts, allowed, "client_kwargs")
+
+    config: dict[str, Any] = {}
+    client_options: dict[str, Any] = {}
+    endpoint = storage_options.get("endpoint_url") or client_opts.get("endpoint_url")
+    if endpoint:
+        config["base_url" if scheme in _GCS_SCHEMES else "endpoint"] = str(endpoint)
+        if str(endpoint).lower().startswith("http://"):
+            client_options["allow_http"] = True
+    if storage_options.get("anon"):
+        config["skip_signature"] = True
 
     if scheme in _S3_SCHEMES:
-        return _translate_s3_options(storage_options, client_opts)
-    if scheme in _GCS_SCHEMES:
-        return _translate_gcs_options(storage_options, client_opts)
-    if scheme in _AZURE_SCHEMES:
-        return _translate_azure_options(storage_options, client_opts)
-    return {}, {}
+        _check_options(storage_options, _COMMON_OPTIONS | _S3_OPTIONS, scheme)
+        _translate_s3_options(storage_options, client_opts, config, client_options)
+    elif scheme in _GCS_SCHEMES:
+        _check_options(storage_options, _COMMON_OPTIONS | {"token"}, scheme)
+        _translate_gcs_token(storage_options.get("token"), config)
+    elif scheme in _AZURE_SCHEMES:
+        _check_options(storage_options, _COMMON_OPTIONS | _AZURE_OPTIONS, scheme)
+        for key in _AZURE_OPTIONS:
+            if value := storage_options.get(key):
+                config["sas_key" if key == "sas_token" else key] = value
+    if client_options:
+        config["client_options"] = client_options
+    return config
 
 
-def _obstore_from_fsspec(store: ZarrFsspecStore, *, mkdir: bool = True) -> ObjectStore:
-    """Construct an ``obstore`` store matching a Zarr ``FsspecStore``."""
-    raw_proto = store.fs.protocol
+def _store_for_path(fs: AbstractFileSystem, path: str, *, mkdir: bool) -> ObjectStore:
+    """Construct the same store for a SEG-Y input directory or a Zarr root."""
+    raw_proto = fs.protocol
     protocols = (raw_proto,) if isinstance(raw_proto, str) else tuple(raw_proto)
     if "file" in protocols or "local" in protocols:
-        return obstore_store.LocalStore(prefix=store.path, mkdir=mkdir)
+        return obstore_store.LocalStore(prefix=path, mkdir=mkdir)
     if "memory" in protocols:
         msg = "fsspec MemoryFileSystem cannot be shared with obstore; use Zarr ObjectStore(MemoryStore()) instead."
         raise TypeError(msg)
@@ -360,18 +309,42 @@ def _obstore_from_fsspec(store: ZarrFsspecStore, *, mkdir: bool = True) -> Objec
         scheme = "gs"
     elif _S3_SCHEMES.intersection(protocols):
         scheme = "s3"
+    elif _AZURE_SCHEMES.intersection(protocols):
+        scheme = "abfs"
     else:
-        scheme = protocols[0]
+        msg = f"Unsupported fsspec protocol for direct obstore I/O: {raw_proto!r}."
+        raise TypeError(msg)
 
-    encoded_path = quote(store.path.lstrip("/"), safe="/:@")
+    encoded_path = quote(path.lstrip("/"), safe="/:@")
     url = f"{scheme}://{encoded_path}"
-    config, client_options = _fsspec_options_to_obstore_config(
-        getattr(store.fs, "storage_options", None),
-        scheme=scheme,
-    )
-    if client_options:
-        return cast("ObjectStore", obstore_store.from_url(url, client_options=client_options, **config))  # type: ignore[call-overload]
-    return obstore_store.from_url(url, **config)
+    return obstore_store.from_url(url, **_store_options(scheme, fs.storage_options))
+
+
+def open_range_reader(fs: AbstractFileSystem, path: str) -> Callable[[list[int], list[int]], list[Bytes]] | None:
+    """Bind one reusable, buffer-returning reader to a SEG-Y file for the worker lifetime."""
+    require_obstore()
+    parent, _, name = path.rpartition("/")
+    try:
+        store = _store_for_path(fs, parent or str(Path(path).parent), mkdir=False)
+    except OBSTORE_ERRORS as exc:
+        logger.warning("Could not initialize obstore SEG-Y reader (%s); falling back to fsspec.", exc)
+        return None
+
+    async def read_contiguous(starts: list[int], ends: list[int]) -> list[Bytes]:
+        requests = (obstore.get_range_async(store, name, start=a, end=b) for a, b in zip(starts, ends, strict=True))
+        return list(await asyncio.gather(*requests))
+
+    def read(starts: list[int], ends: list[int]) -> list[Bytes]:
+        if len(starts) == 1:
+            return [obstore.get_range(store, name, start=starts[0], end=ends[0])]
+        # Even coalesce=0 can merge adjacent requests. Preserve the planner's
+        # parallel ~8 MiB splits for contiguous scans; scattered runs can number
+        # in the thousands, so leave their scheduling to Rust.
+        if starts[1:] == ends[:-1]:
+            return asyncio.run_coroutine_threadsafe(read_contiguous(starts, ends), get_obstore_loop()).result()
+        return obstore.get_ranges(store, name, starts=starts, ends=ends, coalesce=0)
+
+    return read
 
 
 def resolve_obstore(store_path: StorePath, *, mkdir: bool = True) -> tuple[ObjectStore, str]:
@@ -397,7 +370,7 @@ def resolve_obstore(store_path: StorePath, *, mkdir: bool = True) -> tuple[Objec
     if isinstance(store, ZarrLocalStore):
         return obstore_store.LocalStore(prefix=store.root, mkdir=mkdir), prefix
     if isinstance(store, ZarrFsspecStore):
-        return _obstore_from_fsspec(store, mkdir=mkdir), prefix
+        return _store_for_path(store.fs, store.path, mkdir=mkdir), prefix
 
     msg = (
         "Sharded streaming operations require an obstore-compatible Zarr store "

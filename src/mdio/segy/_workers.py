@@ -14,8 +14,8 @@ from mdio.constants import fill_value_map
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
 from mdio.segy._pool import configure_worker_threading
+from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_writer import ShardColumn
-from mdio.segy._shard_writer import ShardLayout
 from mdio.segy._stats import summarize_samples
 from mdio.segy._trace_fetch import fetch_trace_headers
 from mdio.segy._trace_fetch import fetch_traces
@@ -236,15 +236,11 @@ def _write_sharded_region(
     header_bufs = _HeaderBuffers(state, local_grid_map.shape)
     chunk_stats: list[ChunkStats] = []
 
-    live_blocks = [
-        block
-        for block in ChunkIterator(shape=local_grid_map.shape, chunks=shard_layout.chunk_shape[:-1])
-        if not_null[block].any()
-    ]
-    last_idx = len(live_blocks) - 1
     with ShardColumn(shard_layout, spatial_slices, state.data_array.shape[-1]) as column:
-        for idx, block in enumerate(live_blocks):
+        for block in ChunkIterator(local_grid_map.shape, shard_layout.chunk_shape[:-1]).iter_slices():
             live_mask = not_null[block]
+            if not live_mask.any():
+                continue
             trace_indexes = local_grid_map[block][live_mask]
             order, traces, block_raw_headers = fetch_traces(
                 state.segy_file,
@@ -258,7 +254,7 @@ def _write_sharded_region(
             block_stats = summarize_samples(samples)
             if block_stats is not None:
                 chunk_stats.append(block_stats)
-            column.write(block, live, samples, finalize=(idx == last_idx))
+            column.write(block, live, samples)
             del traces, samples, block_raw_headers
 
         column.flush()

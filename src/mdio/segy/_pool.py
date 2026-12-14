@@ -20,8 +20,10 @@ from zarr.core.config import config as zarr_config
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Generator
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from concurrent.futures import Executor
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +114,23 @@ def iter_spawn_pool[T, R](  # noqa: PLR0913
         initializer=initializer,
         initargs=initargs,
     )
+    yield from iter_pool(executor, worker, tasks, num_workers=num_workers, total=total, unit=unit, desc=desc)
+
+
+def iter_pool[T, R](  # noqa: PLR0913
+    executor: Executor,
+    worker: Callable[[T], R],
+    tasks: Iterable[T],
+    *,
+    num_workers: int,
+    total: int,
+    unit: str,
+    desc: str,
+) -> Generator[R]:
+    """Own a thread or process pool, bounding submissions and cancelling queued work on error."""
     max_in_flight = max(num_workers * 4, 64)
-    task_iter = iter(tasks)
     try:
+        task_iter = iter(tasks)
         pending: set[Future[R]] = {executor.submit(worker, task) for task in itertools.islice(task_iter, max_in_flight)}
         with tqdm(total=total, unit=unit, desc=desc) as pbar:
             while pending:
@@ -124,8 +140,5 @@ def iter_spawn_pool[T, R](  # noqa: PLR0913
                     pbar.update(1)
                     with contextlib.suppress(StopIteration):
                         pending.add(executor.submit(worker, next(task_iter)))
-    except BaseException:
+    finally:
         executor.shutdown(wait=True, cancel_futures=True)
-        raise
-    else:
-        executor.shutdown(wait=True)

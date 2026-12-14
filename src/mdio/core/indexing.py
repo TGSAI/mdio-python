@@ -1,9 +1,15 @@
 """Indexing logic."""
 
+from __future__ import annotations
+
 import itertools
 from math import ceil
+from math import prod
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from collections.abc import Sequence
 
 
 class ChunkIterator:
@@ -43,24 +49,25 @@ class ChunkIterator:
         (slice(3,6,None), slice(0,4,None), slice(0,5,None))
     """
 
-    def __init__(self, shape: tuple[int, ...], chunks: tuple[int, ...], dim_names: tuple[str, ...] = None):
-        self.arr_shape = tuple(shape)  # Deep copy to ensure immutability
-        self.len_chunks = tuple(chunks)  # Deep copy to ensure immutability
+    def __init__(self, shape: tuple[int, ...], chunks: tuple[int, ...], dim_names: Sequence[str] | None = None) -> None:
+        self.arr_shape = tuple(shape)
+        self.len_chunks = tuple(chunks)
         self.dims = dim_names
 
-        # Compute number of chunks per dimension, and total number of chunks
-        self.dim_chunks = tuple(
-            [ceil(len_dim / chunk) for len_dim, chunk in zip(self.arr_shape, self.len_chunks, strict=True)]
+        self.dim_chunks = tuple(ceil(size / step) for size, step in zip(self.arr_shape, self.len_chunks, strict=True))
+        self.num_chunks = prod(self.dim_chunks)
+        self._starts = itertools.product(*(range(0, size, step) for size, step in zip(shape, chunks, strict=True)))
+
+    def _slices(self, origin: tuple[int, ...]) -> tuple[slice, ...]:
+        return tuple(
+            slice(i, min(i + step, size)) for i, step, size in zip(origin, self.len_chunks, self.arr_shape, strict=True)
         )
-        self.num_chunks = np.prod(self.dim_chunks)
 
-        # Under the hood stuff for the iterator. This generates C-ordered
-        # permutation of chunk indices.
-        dim_ranges = [range(dim_len) for dim_len in self.dim_chunks]
-        self._ranges = itertools.product(*dim_ranges)
-        self._idx = 0
+    def iter_slices(self) -> Iterator[tuple[slice, ...]]:
+        """Iterate remaining chunks as positional slices regardless of dimension names."""
+        return map(self._slices, self._starts)
 
-    def __iter__(self) -> "ChunkIterator":
+    def __iter__(self) -> ChunkIterator:
         """Iteration context."""
         return self
 
@@ -68,33 +75,7 @@ class ChunkIterator:
         """Get total number of chunks."""
         return self.num_chunks
 
-    def __next__(self) -> dict[str, slice]:
-        """Iteration logic."""
-        if self._idx <= self.num_chunks:
-            # We build slices here. It is dimension agnostic
-            current_start = next(self._ranges)
-
-            start_indices = tuple(dim * chunk for dim, chunk in zip(current_start, self.len_chunks, strict=True))
-
-            # Calculate stop indices, making the last slice fit the data exactly
-            stop_indices = tuple(
-                min((dim + 1) * chunk, self.arr_shape[i])
-                for i, (dim, chunk) in enumerate(zip(current_start, self.len_chunks, strict=True))
-            )
-
-            slices = tuple(slice(start, stop) for start, stop in zip(start_indices, stop_indices, strict=True))
-
-            if self.dims:  # noqa SIM108
-                # Example
-                # {"inline":slice(3,6,None), "crossline":slice(0,4,None), "depth":slice(0,5,None)}
-                result = dict(zip(self.dims, slices, strict=False))
-            else:
-                # Example
-                # (slice(3,6,None), slice(0,4,None), slice(0,5,None))
-                result = slices
-
-            self._idx += 1
-
-            return result
-
-        raise StopIteration
+    def __next__(self) -> dict[str, slice] | tuple[slice, ...]:
+        """Return the next chunk, optionally keyed by dimension name."""
+        slices = self._slices(next(self._starts))
+        return dict(zip(self.dims, slices, strict=False)) if self.dims else slices

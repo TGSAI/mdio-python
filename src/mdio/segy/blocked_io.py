@@ -25,9 +25,9 @@ from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import iter_spawn_pool
 from mdio.segy._pool import memory_bounded_worker_count
+from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
 from mdio.segy._shard_writer import SHARD_WRITE_CONCURRENCY
-from mdio.segy._shard_writer import ShardLayout
 from mdio.segy._stats import StatsAccumulator
 from mdio.segy._trace_fetch import FETCH_BATCH_BYTES
 from mdio.segy._workers import trace_worker
@@ -173,7 +173,7 @@ def _run_ingest_pool(
         initializer=trace_worker_init,
         initargs=initargs,
         worker=trace_worker,
-        tasks=chunk_iter,
+        tasks=chunk_iter.iter_slices(),
         total=plan.num_blocks,
         unit=plan.unit,
         desc="Ingesting traces",

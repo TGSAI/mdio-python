@@ -66,10 +66,9 @@ def segy_to_mdio(  # noqa: PLR0913
             instance; ``dict`` is still accepted (deprecated as of 1.2, planned for removal in
             a future release) but logs a deprecation warning.
         segy_header_overrides: Option to override specific SEG-Y headers during ingestion.
-        client: Storage backend client. ``None`` (default) uses standard fsspec/Zarr writes.
-            Pass ``"obstore"`` to opt into the experimental direct streaming ``obstore`` writer
-            for sharded Zarr v3 stores (warns and falls back to fsspec/Zarr when ineligible,
-            e.g. unsharded stores).
+        client: ``None`` uses fsspec/Zarr. For sharded Zarr v3 stores, ``"obstore"`` enables
+            experimental direct SEG-Y range reads and streaming shard writes. Ineligible
+            inputs or outputs fall back to the standard backend with a warning.
     """
     typed_grid_overrides = _coerce_grid_overrides(grid_overrides)
 

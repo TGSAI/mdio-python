@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,6 +14,7 @@ from segy.schema import Endianness
 from segy.schema import ScalarType as SegyScalarType
 from segy.standards import get_segy_standard
 
+from mdio.segy import _trace_fetch
 from mdio.segy._stats import StatsAccumulator
 from mdio.segy._stats import summarize_samples
 from mdio.segy._trace_fetch import fetch_trace_headers
@@ -20,7 +22,13 @@ from mdio.segy._trace_fetch import fetch_traces
 from mdio.segy.file import SegyFileWrapper
 
 if TYPE_CHECKING:
+    from collections.abc import Buffer
+    from collections.abc import Callable
     from pathlib import Path
+
+    from segy.arrays import TraceArray
+
+    type _SegyFixture = tuple[Path, SegyFileWrapper, TraceArray]
 
 
 def _write_segy(
@@ -229,6 +237,120 @@ class TestFetchTraceHeaders:
         monkeypatch.setattr(segy_file.fs, "cat_ranges", _truncated)
         with pytest.raises(OSError, match="Short read from"):
             fetch_trace_headers(segy_file, (0, 8))
+
+
+class _BufferOnly:
+    """PEP 688 buffer-protocol object omitting ``__len__``."""
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __buffer__(self, _flags: int) -> memoryview:
+        return memoryview(self._payload)
+
+
+def _forbid_fallback(*_args: object, **_kwargs: object) -> list[Buffer]:
+    pytest.fail("Unexpected fallback reader")
+
+
+def _failed_read(_starts: list[int], _ends: list[int]) -> list[Buffer]:
+    msg = "Storage read failed"
+    raise RuntimeError(msg)
+
+
+class TestRangeBufferHooks:
+    """Direct ``read_range_buffers``, ``_storage``, and ``obstore_reader`` hooks."""
+
+    @pytest.fixture
+    def segy_20(self, tmp_path: Path) -> _SegyFixture:
+        """Create a 20-trace SEG-Y file and snapshot its reference traces."""
+        path = tmp_path / "hook.sgy"
+        segy_file, _ = _write_segy(path, endianness=Endianness.BIG, data_format=SegyScalarType.FLOAT32, num_traces=20)
+        return path, segy_file, segy_file.trace[:]
+
+    @staticmethod
+    def _assert_matches(segy_file: SegyFileWrapper, ref_traces: TraceArray, indices: np.ndarray) -> None:
+        order, traces, raw_headers = fetch_traces(segy_file, indices, keep_raw_headers=True)
+        expected = ref_traces[indices[order]]
+        assert raw_headers is not None
+        assert_array_equal(order, np.argsort(indices, kind="stable"))
+        assert_array_equal(traces["header"], expected.header)
+        assert_array_equal(traces["data"], expected.sample)
+        assert_array_equal(fetch_trace_headers(segy_file, (2, 18)), ref_traces[2:18].header)
+
+    @pytest.mark.parametrize(
+        ("mode", "wrap"),
+        [
+            ("public", bytearray),
+            ("storage", _BufferOnly),
+            ("public", lambda b: memoryview(np.frombuffer(b, dtype=np.uint32))),
+        ],
+    )
+    def test_precedence_buffers_and_batching(
+        self,
+        segy_20: _SegyFixture,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+        wrap: Callable[[bytes], Buffer],
+    ) -> None:
+        """Public > ``_storage`` > ``obstore_reader`` > fsspec; accepts buffers and batches."""
+        path, segy_file, ref_traces = segy_20
+        raw = path.read_bytes()
+        calls: list[int] = []
+
+        def _reader(starts: list[int], ends: list[int]) -> list[Buffer]:
+            calls.append(len(starts))
+            return [wrap(raw[s:e]) for s, e in zip(starts, ends, strict=True)]
+
+        storage = SimpleNamespace(read_range_buffers=_forbid_fallback if mode == "public" else _reader)
+        monkeypatch.setattr(segy_file, "read_range_buffers", _reader if mode == "public" else None, raising=False)
+        monkeypatch.setattr(segy_file, "_storage", storage, raising=False)
+        monkeypatch.setattr(segy_file, "obstore_reader", _forbid_fallback)
+        monkeypatch.setattr(segy_file.fs, "cat_ranges", _forbid_fallback)
+        monkeypatch.setattr(_trace_fetch, "FETCH_BATCH_BYTES", 2 * segy_file.spec.trace.dtype.itemsize)
+        self._assert_matches(segy_file, ref_traces, np.array([16, 0, 8, 4, 12], dtype=np.int64))
+        assert calls[:3] == [2, 2, 1]
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            ("public", _failed_read, RuntimeError, "Storage read failed"),
+            ("storage", _failed_read, RuntimeError, "Storage read failed"),
+            ("public", lambda _s, _e: [b"x", b"x", b"x"], OSError, "Short read from"),
+            ("public", lambda s, e: [b"\x00" * (e[0] - s[0] + 1), b"", b""], OSError, "Overlong read from"),
+            ("public", lambda _s, _e: [b""], OSError, "Mismatched range count"),
+            ("public", lambda _s, _e: [None, None, None], TypeError, None),
+        ],
+    )
+    def test_hook_errors(
+        self,
+        segy_20: _SegyFixture,
+        monkeypatch: pytest.MonkeyPatch,
+        case: tuple[str, Callable[[list[int], list[int]], object], type[Exception], str | None],
+    ) -> None:
+        """Hook exceptions and invalid responses fail loudly without calling ``fs.cat_ranges``."""
+        _, segy_file, _ = segy_20
+        mode, hook, exc_type, match = case
+        if mode == "public":
+            monkeypatch.setattr(segy_file, "read_range_buffers", hook, raising=False)
+        else:
+            monkeypatch.setattr(segy_file, "_storage", SimpleNamespace(read_range_buffers=hook), raising=False)
+        monkeypatch.setattr(segy_file.fs, "cat_ranges", _forbid_fallback)
+        with pytest.raises(exc_type, match=match):
+            fetch_traces(segy_file, np.array([0, 4, 8], dtype=np.int64))
+        if exc_type is RuntimeError:
+            with pytest.raises(exc_type, match=match):
+                fetch_trace_headers(segy_file, (0, 6))
+
+    def test_real_obstore_reader(self, segy_20: _SegyFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Real ``SegyFileWrapper(..., use_obstore=True).obstore_reader`` bypasses ``fs.cat_ranges``."""
+        pytest.importorskip("obstore")
+        path, segy_file, ref_traces = segy_20
+        direct = SegyFileWrapper(path, spec=segy_file.spec, use_obstore=True)
+        assert callable(direct.obstore_reader)
+        monkeypatch.setattr(direct.fs, "cat_ranges", _forbid_fallback)
+        monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", 4 * direct.spec.trace.dtype.itemsize)
+        self._assert_matches(direct, ref_traces, np.array([17, 1, 2, 11, 5, 19], dtype=np.int64))
 
 
 class TestSummarizeAndAccumulateStats:

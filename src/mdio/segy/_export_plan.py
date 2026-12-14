@@ -1,0 +1,128 @@
+"""Plan C-order SEG-Y offsets and shard-local masks without materializing the whole grid."""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from typing import Any
+
+import numpy as np
+
+from mdio.core.indexing import ChunkIterator
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+    from zarr import Array as zarr_Array
+
+logger = logging.getLogger(__name__)
+_MASK_READ_WINDOW_BYTES = 64 * 1024**2
+
+
+@dataclass(frozen=True, slots=True)
+class _ShardExportTask:
+    """Offsets and selected traces for one spatial shard; fully live shards need no bit mask."""
+
+    shard_spatial: tuple[int, ...]
+    spatial_slices: tuple[slice, ...]
+    shard_row_start: NDArray[np.int64]
+    packed_mask: bytes | None
+
+    def unpack_mask(self) -> NDArray[np.bool_]:
+        """Recover the edge-clipped mask, discarding any padding bits in the last byte."""
+        shape = tuple(s.stop - s.start for s in self.spatial_slices)
+        if self.packed_mask is None:
+            return np.ones(shape, dtype=bool)
+        bits = np.frombuffer(self.packed_mask, dtype=np.uint8)
+        return np.unpackbits(bits, count=math.prod(shape)).view(np.bool_).reshape(shape)
+
+
+def _window_shape(
+    shape: tuple[int, ...],
+    shards: tuple[int, ...],
+    mask_chunks: tuple[int, ...] | None,
+    window_bytes: int,
+) -> tuple[int, ...]:
+    """Keep windows contiguous in C order and avoid splitting spatial shards."""
+    for axis, unit in enumerate(shards):
+        tail = math.prod(shape[axis + 1 :])
+        capacity = window_bytes // max(1, tail)
+        if capacity < unit and unit == 1 and axis < len(shape) - 1:
+            continue
+        step = min(shape[axis], max(1, capacity // unit) * unit)
+        if mask_chunks is not None and step < shape[axis]:
+            alignment = math.lcm(unit, mask_chunks[axis])
+            if 0 < alignment <= step:
+                step = (step // alignment) * alignment
+        window = (1,) * axis + (step, *shape[axis + 1 :])
+        if step * tail > window_bytes:
+            logger.warning(
+                "Shard-aligned trace mask window %s requires %d bytes, exceeding the %d-byte target "
+                "(spatial shards %s). Export planning may use additional memory.",
+                window,
+                step * tail,
+                window_bytes,
+                shards,
+            )
+        return window
+    raise AssertionError  # pragma: no cover
+
+
+def _plan_live_mask_and_tasks(
+    trace_mask_array: zarr_Array[Any] | NDArray[np.bool_],
+    selection_mask: NDArray[np.bool_] | zarr_Array[Any] | None,
+    shard_spatial_shape: tuple[int, ...],
+    *,
+    window_bytes: int = _MASK_READ_WINDOW_BYTES,
+) -> tuple[list[_ShardExportTask], int]:
+    """Read mask windows once and ship only each worker's selected shard bits."""
+    shape = tuple(int(s) for s in trace_mask_array.shape)
+    if selection_mask is not None and shape != selection_mask.shape:
+        msg = "Selection mask and trace mask shapes do not match."
+        raise ValueError(msg)
+    if not all(shape):
+        return [], 0
+
+    chunks = getattr(trace_mask_array, "chunks", None)
+    window_shape = _window_shape(shape, shard_spatial_shape, chunks, window_bytes)
+    total = 0
+    tasks: list[_ShardExportTask] = []
+    for window in ChunkIterator(shape, window_shape).iter_slices():
+        live = np.asarray(trace_mask_array[window], dtype=bool)
+        if selection_mask is not None:
+            live = live & np.asarray(selection_mask[window], dtype=bool)
+        if live.any():
+            total += _append_window(tasks, live, window, shard_spatial_shape, total)
+        del live  # Release this window before reading the next one.
+    return tasks, total
+
+
+def _append_window(
+    tasks: list[_ShardExportTask],
+    live: NDArray[np.bool_],
+    window: tuple[slice, ...],
+    shards: tuple[int, ...],
+    base: int,
+) -> int:
+    """Assign each shard the exclusive C-order prefix of live traces in each of its rows."""
+    counts = np.asarray(live.sum(axis=-1, dtype=np.int64))
+    row_start = np.cumsum(counts).reshape(counts.shape)
+    row_start -= counts
+    row_start += base
+    for block in ChunkIterator(live.shape, shards).iter_slices():
+        mask = live[block]
+        if not mask.any():
+            continue
+        region = tuple(slice(w.start + b.start, w.start + b.stop) for w, b in zip(window, block, strict=True))
+        outer = block[:-1]
+        tasks.append(
+            _ShardExportTask(
+                shard_spatial=tuple(s.start // n for s, n in zip(region, shards, strict=True)),
+                spatial_slices=region,
+                shard_row_start=np.array(row_start[outer], copy=True),
+                packed_mask=None if mask.all() else np.packbits(mask).tobytes(),
+            )
+        )
+        row_start[outer] += mask.sum(axis=-1, dtype=np.int64)
+    return int(counts.sum())

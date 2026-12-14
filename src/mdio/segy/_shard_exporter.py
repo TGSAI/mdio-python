@@ -2,11 +2,10 @@
 
 Mirrors the direct streaming ingestion path in :mod:`mdio.segy._shard_writer`:
 
-- Opens the Zarr v3 sharded data array via :class:`~mdio.segy._shard_writer.ShardLayout` and
+- Opens the Zarr v3 sharded data array via :class:`~mdio.segy._shard_layout.ShardLayout` and
   reads trailing shard indices and coalesced inner-chunk byte ranges concurrently through Rust
   ``obstore`` (S3, GCS, Azure, local, memory).
-- Streams one inner-chunk spatial block at a time with 1-block async prefetch pipelining, keeping
-  worker RSS flat (~300–500 MiB/worker) instead of materializing full shard columns in Dask.
+- Streams one inner-chunk spatial block at a time with one-block async prefetch.
 - Pre-computes exact C-order trace offsets from ``trace_mask`` and writes serialized SEG-Y trace
   bytes directly to their final offsets in ``output_path`` via ``os.pwrite``, eliminating temporary
   block files and the serial ``concat_files`` merge pass.
@@ -14,7 +13,6 @@ Mirrors the direct streaming ingestion path in :mod:`mdio.segy._shard_writer`:
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import contextlib
 import logging
@@ -25,36 +23,33 @@ import pickle
 import secrets
 import struct
 import threading
-from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import as_completed
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
 import numcodecs.blosc
 import numpy as np
-import zarr
 from psutil import virtual_memory
 from tqdm.auto import tqdm
 from zarr import open_group as zarr_open_group
-from zarr.codecs import BloscCodec
 
+import __main__
 from mdio.api.io import _normalize_storage_options
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
-from mdio.core.utils_write import get_constrained_chunksize
-from mdio.segy._obstore import get_obstore_loop
-from mdio.segy._obstore import obstore
+from mdio.segy._export_plan import _plan_live_mask_and_tasks
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import configure_worker_threading
+from mdio.segy._pool import iter_pool
 from mdio.segy._pool import iter_spawn_pool
 from mdio.segy._pool import memory_bounded_worker_count
-from mdio.segy._shard_writer import _EMPTY_CHUNK_SENTINEL
-from mdio.segy._shard_writer import ShardLayout
+from mdio.segy._shard_layout import ShardLayout
+from mdio.segy._shard_reader import iter_shard_blocks
 from mdio.segy.creation import make_segy_factory
 from mdio.segy.creation import prepare_segy_file_headers
 from mdio.segy.utilities import project_headers_array
@@ -62,7 +57,6 @@ from mdio.segy.utilities import resolve_projected_header_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from numpy.typing import NDArray
     from segy.factory import SegyFactory
@@ -71,17 +65,17 @@ if TYPE_CHECKING:
     from zarr import Array as zarr_Array
     from zarr import Group as zarr_Group
 
+    from mdio.segy._export_plan import _ShardExportTask
+    from mdio.segy._shard_reader import EncodedBlock
+
 logger = logging.getLogger(__name__)
 
-_EMPTY_SENTINEL_U64 = int(_EMPTY_CHUNK_SENTINEL)
 _UNSUPPORTED_CF_ATTR_KEYS = ("scale_factor", "add_offset", "missing_value")
 _BASE64_F32_BYTES = 4
 _BASE64_F64_BYTES = 8
 # Fetch headers per live inner block instead of the full shard bounding box when live block fill
 # density falls below 50%, avoiding read amplification on sparse selection masks.
 _SPARSE_HEADER_BBOX_RATIO = 0.5
-_MASK_READ_WINDOW_BYTES = 64 * 1024**2
-_LIVE_MASK_CHUNK_BYTES = 10 * 1024**2
 
 
 def _is_nan_fill_value(value: object) -> bool:
@@ -103,7 +97,7 @@ def _is_nan_fill_value(value: object) -> bool:
     return False
 
 
-def _has_unsupported_cf_coding(data_array: zarr_Array) -> bool:
+def _has_unsupported_cf_coding(data_array: zarr_Array[Any]) -> bool:
     """Return True if xarray ``mask_and_scale`` would transform values from raw Zarr chunks."""
     attrs = data_array.attrs
     if any(k in attrs for k in _UNSUPPORTED_CF_ATTR_KEYS):
@@ -124,22 +118,12 @@ class _ExportPlan:
 
 
 @dataclass(frozen=True, slots=True)
-class _ShardExportTask:
-    """Compact per-shard-column payload dispatched to an export worker process."""
-
-    shard_spatial: tuple[int, ...]
-    spatial_slices: tuple[slice, ...]
-    shard_row_start: NDArray[np.int64]
-
-
-@dataclass(frozen=True, slots=True)
 class _ExportWorkerConfig:
     """Picklable per-export configuration passed once to each worker initializer."""
 
     input_path: str
     storage_options: dict[str, Any] | None
     data_variable_name: str
-    live_mask: zarr_Array
     segy_spec: SegySpec
     binary_header: dict[str, int]
     output_path: str
@@ -154,7 +138,7 @@ class _ExportWorkerState:
     """Per-process handles initialized once by :func:`_export_worker_init`."""
 
     config: _ExportWorkerConfig
-    header_array: zarr_Array
+    header_array: zarr_Array[Any]
     layout: ShardLayout
     segy_factory: SegyFactory
 
@@ -226,94 +210,6 @@ def _pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int) -> N
         written += n
 
 
-async def _fetch_shard_index_async(
-    layout: ShardLayout,
-    path: str,
-) -> NDArray[np.uint64] | None:
-    """Fetch and decode one shard's trailing offset/length index, or ``None`` if absent."""
-    try:
-        resp = await obstore.get_async(
-            layout.object_store,
-            path,
-            options={"range": {"suffix": layout.expected_index_size}},
-        )
-        raw = (await resp.bytes_async()).to_bytes()
-    except (FileNotFoundError, obstore.exceptions.NotFoundError):
-        return None
-    return layout.decode_index(raw)
-
-
-async def _fetch_column_indices_async(
-    layout: ShardLayout,
-    shard_paths: list[str],
-) -> list[NDArray[np.uint64] | None]:
-    """Fetch all time-shard trailing indices for one spatial shard column concurrently."""
-    return list(await asyncio.gather(*(_fetch_shard_index_async(layout, p) for p in shard_paths)))
-
-
-async def _fetch_single_shard_block_async(
-    layout: ShardLayout,
-    path: str,
-    depth_indices: list[int],
-    starts: list[int],
-    ends: list[int],
-) -> tuple[list[int], list[bytes]]:
-    """Fetch coalesced byte ranges for one inner spatial block inside a single time shard."""
-    parts = await obstore.get_ranges_async(layout.object_store, path, starts=starts, ends=ends)
-    return depth_indices, [bytes(part) for part in parts]
-
-
-async def _fetch_block_ranges_async(
-    layout: ShardLayout,
-    shard_paths: list[str],
-    indices: list[NDArray[np.uint64] | None],
-    local_spatial: tuple[int, ...],
-    n_samples: int,
-) -> list[tuple[int, list[int], list[bytes]]]:
-    """Concurrently fetch all non-empty depth inner chunks for one spatial block across time shards."""
-    chunk_depth = layout.chunk_shape[-1]
-    shard_depth = layout.shard_shape[-1]
-    depth_per_shard = layout.chunks_per_shard[-1]
-
-    shard_ids: list[int] = []
-    coros = []
-    for shard_idx, index_table in enumerate(indices):
-        if index_table is None:
-            continue
-        entries = index_table[local_spatial]
-        depth_indices: list[int] = []
-        starts: list[int] = []
-        ends: list[int] = []
-        for depth_idx in range(depth_per_shard):
-            if shard_idx * shard_depth + depth_idx * chunk_depth >= n_samples:
-                break
-            off = int(entries[depth_idx, 0])
-            length = int(entries[depth_idx, 1])
-            if off != _EMPTY_SENTINEL_U64 and length > 0:
-                depth_indices.append(depth_idx)
-                starts.append(off)
-                ends.append(off + length)
-        if depth_indices:
-            shard_ids.append(shard_idx)
-            coros.append(
-                _fetch_single_shard_block_async(
-                    layout,
-                    shard_paths[shard_idx],
-                    depth_indices,
-                    starts,
-                    ends,
-                )
-            )
-
-    if not coros:
-        return []
-    fetched = await asyncio.gather(*coros)
-    return [
-        (shard_idx, depth_indices, raw_chunks)
-        for shard_idx, (depth_indices, raw_chunks) in zip(shard_ids, fetched, strict=True)
-    ]
-
-
 def _export_worker_init(config: _ExportWorkerConfig) -> None:
     """Initialize per-process Zarr, ``obstore``, and ``SegyFactory`` handles once per worker."""
     global _worker_state  # noqa: PLW0603
@@ -326,7 +222,7 @@ def _export_worker_init(config: _ExportWorkerConfig) -> None:
         storage_options=config.storage_options,
         use_consolidated=False,
     )
-    data_array = zarr_group[config.data_variable_name]
+    data_array = zarr_group.get_array(config.data_variable_name)
     layout = ShardLayout.from_array(data_array, read_only=True)
     if layout is None:
         msg = f"Expected sharded Zarr v3 array for {config.data_variable_name!r} inside export worker."
@@ -334,14 +230,14 @@ def _export_worker_init(config: _ExportWorkerConfig) -> None:
 
     _worker_state = _ExportWorkerState(
         config=config,
-        header_array=zarr_group["headers"],
+        header_array=zarr_group.get_array("headers"),
         layout=layout,
         segy_factory=make_segy_factory(spec=config.segy_spec, binary_header=config.binary_header),
     )
 
 
 def _read_projected_headers(
-    header_array: zarr_Array,
+    header_array: zarr_Array[Any],
     segy_spec: SegySpec,
     origin_slices: tuple[slice, ...],
     local_slices: tuple[slice, ...],
@@ -355,9 +251,10 @@ def _read_projected_headers(
 
 
 def _decode_and_write_block(  # noqa: PLR0913
+    *,
     state: _ExportWorkerState,
     fd: int,
-    fetched: list[tuple[int, list[int], list[bytes]]],
+    fetched: EncodedBlock,
     block_slices: tuple[slice, ...],
     shard_live_mask: NDArray[np.bool_],
     shard_row_start: NDArray[np.int64],
@@ -375,30 +272,23 @@ def _decode_and_write_block(  # noqa: PLR0913
     config = state.config
     samples_buf = np.full((n_live, config.n_samples), layout.fill_value, dtype=layout.dtype)
     chunk_depth = layout.chunk_shape[-1]
-    shard_depth = layout.shard_shape[-1]
-
-    for shard_idx, depth_indices, raw_chunks in fetched:
-        for depth_idx, raw_bytes in zip(depth_indices, raw_chunks, strict=True):
-            start = shard_idx * shard_depth + depth_idx * chunk_depth
-            width = min(chunk_depth, config.n_samples - start)
-            decoded = layout.decode_chunk(raw_bytes)
-            samples_buf[:, start : start + width] = decoded[(*live_positions, slice(0, width))]
+    for start, raw_bytes in fetched:
+        width = min(chunk_depth, config.n_samples - start)
+        decoded = layout.decode_chunk(raw_bytes)
+        samples_buf[:, start : start + width] = decoded[..., :width][live_positions]
 
     block_headers_live = block_headers[live_positions]
 
     outer_slices = block_slices[:-1]
-    c_last = block_slices[-1].start
-    preceding_in_shard = np.asarray(shard_live_mask[(*outer_slices, slice(0, c_last))].sum(axis=-1, dtype=np.int64))
     row_counts = np.asarray(block_live.sum(axis=-1, dtype=np.int64))
-    outer_starts = tuple(s.start for s in outer_slices)
+    starts = np.asarray(shard_row_start[outer_slices])
 
     cursor = 0
     for outer_local in np.ndindex(block_live.shape[:-1]):
         cnt = int(row_counts[outer_local])
         if cnt == 0:
             continue
-        outer_in_shard = tuple(o0 + ol for o0, ol in zip(outer_starts, outer_local, strict=True))
-        trace_off = int(shard_row_start[outer_in_shard]) + int(preceding_in_shard[outer_local])
+        trace_off = int(starts[outer_local])
         raw_segy = segy_factory.create_traces(
             block_headers_live[cursor : cursor + cnt],
             samples_buf[cursor : cursor + cnt],
@@ -406,6 +296,9 @@ def _decode_and_write_block(  # noqa: PLR0913
         _pwrite_all(fd, raw_segy, config.base_offset + trace_off * config.trace_byte_size)
         cursor += cnt
 
+    # Blocks are visited in C order. Advance the row cursors once per block
+    # instead of re-counting all preceding mask entries for every block.
+    shard_row_start[outer_slices] += row_counts
     return n_live
 
 
@@ -419,58 +312,30 @@ def _export_shard_with_state(
     active_factory = state.segy_factory if segy_factory is None else segy_factory
     config = state.config
     layout = state.layout
-    loop = get_obstore_loop()
-    shard_paths = layout.column_paths(task.shard_spatial, config.n_samples)
-
-    # Lazily slice this shard's mask from the compressed in-memory live_mask Zarr array.
-    shard_live_mask = np.asarray(config.live_mask[task.spatial_slices], dtype=bool)
-
-    # 1. Fetch all time-shard trailing indices concurrently.
-    indices = asyncio.run_coroutine_threadsafe(
-        _fetch_column_indices_async(layout, shard_paths),
-        loop,
-    ).result()
-
-    # 2. Identify live inner spatial blocks inside this shard column (C-order).
+    shard_live_mask = task.unpack_mask()
     chunk_spatial = layout.chunk_shape[:-1]
-    live_blocks: list[tuple[tuple[int, ...], tuple[slice, ...]]] = [
-        (tuple(b.start // c for b, c in zip(block_slices, chunk_spatial, strict=True)), block_slices)
-        for block_slices in ChunkIterator(shape=shard_live_mask.shape, chunks=chunk_spatial)
-        if np.any(shard_live_mask[block_slices])
-    ]
+    chunks = ChunkIterator(shard_live_mask.shape, chunk_spatial).iter_slices()
+    live_blocks = [block for block in chunks if shard_live_mask[block].any()]
 
     if not live_blocks:
         return 0
 
-    # 3. Fetch and project headers once for dense shards; for sparse masks (<50% bbox fill), fetch
+    # Fetch and project headers once for dense shards; for sparse masks (<50% bbox fill), fetch
     # per live inner block so dead header chunks inside the bounding box are not read needlessly.
     ndim_spatial = len(shard_live_mask.shape)
-    hdr_starts = tuple(min(bs[d].start for _, bs in live_blocks) for d in range(ndim_spatial))
-    hdr_stops = tuple(max(bs[d].stop for _, bs in live_blocks) for d in range(ndim_spatial))
+    hdr_starts = tuple(min(bs[d].start for bs in live_blocks) for d in range(ndim_spatial))
+    hdr_stops = tuple(max(bs[d].stop for bs in live_blocks) for d in range(ndim_spatial))
     bbox_blocks = math.prod(-(-(hdr_stops[d] - hdr_starts[d]) // chunk_spatial[d]) for d in range(ndim_spatial))
     headers_region: NDArray[Any] | None = None
     if len(live_blocks) >= bbox_blocks * _SPARSE_HEADER_BBOX_RATIO:
         hdr_slices = tuple(slice(h0, h1) for h0, h1 in zip(hdr_starts, hdr_stops, strict=True))
         headers_region = _read_projected_headers(state.header_array, config.segy_spec, task.spatial_slices, hdr_slices)
 
-    # 4. Pipeline range GETs (block i+1) with Blosc decode + SEG-Y serialize + os.pwrite (block i).
-    def _submit_fetch(local_spatial: tuple[int, ...]) -> Future[list[tuple[int, list[int], list[bytes]]]]:
-        return asyncio.run_coroutine_threadsafe(
-            _fetch_block_ranges_async(layout, shard_paths, indices, local_spatial, config.n_samples),
-            loop,
-        )
-
     traces_written = 0
-    next_fut: Future[list[tuple[int, list[int], list[bytes]]]] | None = None
-    fd = os.open(config.output_path, os.O_WRONLY)
-    try:
-        next_fut = _submit_fetch(live_blocks[0][0])
-        for idx, (_local_spatial, block_slices) in enumerate(live_blocks):
-            cur_fut = next_fut
-            next_fut = None
-            fetched = cur_fut.result()
-            if idx + 1 < len(live_blocks):
-                next_fut = _submit_fetch(live_blocks[idx + 1][0])
+    row_cursors = task.shard_row_start.copy()
+    blocks = iter_shard_blocks(layout, task.shard_spatial, live_blocks, config.n_samples)
+    with contextlib.closing(blocks), os.fdopen(os.open(config.output_path, os.O_WRONLY), "wb") as output:
+        for block_slices, fetched in blocks:
             if headers_region is not None:
                 hdr_block_slices = tuple(
                     slice(bs.start - h0, bs.stop - h0) for bs, h0 in zip(block_slices, hdr_starts, strict=True)
@@ -482,19 +347,14 @@ def _export_shard_with_state(
                 )
             traces_written += _decode_and_write_block(
                 state=state,
-                fd=fd,
+                fd=output.fileno(),
                 fetched=fetched,
                 block_slices=block_slices,
                 shard_live_mask=shard_live_mask,
-                shard_row_start=task.shard_row_start,
+                shard_row_start=row_cursors,
                 block_headers=block_headers,
                 segy_factory=active_factory,
             )
-    finally:
-        if next_fut is not None:
-            next_fut.cancel()
-        os.close(fd)
-
     return traces_written
 
 
@@ -507,156 +367,21 @@ def _export_shard_worker(task: _ShardExportTask) -> int:
     return _export_shard_with_state(state, task)
 
 
-def _compute_read_window(
-    spatial_shape: tuple[int, ...],
-    shard_spatial_shape: tuple[int, ...],
-    mask_chunks: tuple[int, ...] | None,
-    window_bytes: int,
-) -> tuple[int, int]:
-    """Choose the outermost C-ordered ``(read_axis, read_step)`` bounded by ``window_bytes``."""
-    split_axis = next((d for d, s in enumerate(shard_spatial_shape) if s > 1), len(spatial_shape) - 1)
-    for axis in range(split_axis + 1):
-        tail_elems = math.prod(spatial_shape[axis + 1 :])
-        unit = shard_spatial_shape[axis]
-        max_elems = window_bytes // max(1, tail_elems)
-        if max_elems < unit and axis < split_axis:
-            continue
-        step = min(spatial_shape[axis], max(1, max_elems // unit) * unit)
-        if mask_chunks is not None and step < spatial_shape[axis] and mask_chunks[axis] > 0:
-            align = math.lcm(unit, mask_chunks[axis])
-            if align <= step:
-                step = (step // align) * align
-        return axis, step
-    raise AssertionError  # pragma: no cover
-
-
-def _emit_window_shard_tasks(
-    window_live: NDArray[np.bool_],
-    window_starts: tuple[int, ...],
-    shard_spatial_shape: tuple[int, ...],
-    running_total: int,
-    tasks: list[_ShardExportTask],
-) -> int:
-    """Append non-empty :class:`_ShardExportTask` entries for one C-ordered mask window."""
-    window_shape = window_live.shape
-    window_shard_starts = tuple(start // s for start, s in zip(window_starts, shard_spatial_shape, strict=True))
-
-    row_totals = np.asarray(window_live.sum(axis=-1, dtype=np.int64))
-    row_base = (running_total + np.cumsum(row_totals.ravel(), dtype=np.int64) - row_totals.ravel()).reshape(
-        row_totals.shape
-    )
-    running_total += int(row_totals.sum())
-
-    outer_shard_counts = tuple(-(-dim // s) for dim, s in zip(window_shape[:-1], shard_spatial_shape[:-1], strict=True))
-    last_shard_size = shard_spatial_shape[-1]
-    n_last_local = -(-window_shape[-1] // last_shard_size)
-    running_strip = np.zeros(row_totals.shape, dtype=np.int64)
-
-    for last_local in range(n_last_local):
-        j0 = last_local * last_shard_size
-        j1 = min(j0 + last_shard_size, window_shape[-1])
-        strip_counts = np.asarray(window_live[..., j0:j1].sum(axis=-1, dtype=np.int64))
-        strip_start = row_base + running_strip
-        last_global_slice = slice(window_starts[-1] + j0, window_starts[-1] + j1)
-        last_global_shard = window_shard_starts[-1] + last_local
-
-        for outer_local in np.ndindex(outer_shard_counts):
-            outer_local_slices = tuple(
-                slice(idx * s, min((idx + 1) * s, dim))
-                for idx, s, dim in zip(outer_local, shard_spatial_shape[:-1], window_shape[:-1], strict=True)
-            )
-            if not np.any(strip_counts[outer_local_slices]):
-                continue
-            tasks.append(
-                _ShardExportTask(
-                    shard_spatial=(
-                        *(base + rel for base, rel in zip(window_shard_starts[:-1], outer_local, strict=True)),
-                        last_global_shard,
-                    ),
-                    spatial_slices=(
-                        *(
-                            slice(w0 + loc.start, w0 + loc.stop)
-                            for w0, loc in zip(window_starts[:-1], outer_local_slices, strict=True)
-                        ),
-                        last_global_slice,
-                    ),
-                    shard_row_start=np.array(strip_start[outer_local_slices], dtype=np.int64, order="C", copy=True),
-                )
-            )
-
-        running_strip += strip_counts
-
-    return running_total
-
-
-def _plan_live_mask_and_tasks(
-    trace_mask_array: zarr_Array | NDArray[np.bool_],
-    selection_mask: NDArray[np.bool_] | zarr_Array | None,
-    shard_spatial_shape: tuple[int, ...],
-    *,
-    window_bytes: int = _MASK_READ_WINDOW_BYTES,
-) -> tuple[zarr_Array, list[_ShardExportTask], int]:
-    """Stream ``trace_mask`` in bounded N-D windows into compressed Zarr and C-order shard tasks."""
-    spatial_shape = tuple(int(s) for s in trace_mask_array.shape)
-    if selection_mask is not None and spatial_shape != tuple(int(s) for s in selection_mask.shape):
-        msg = "Selection mask and trace mask shapes do not match."
-        raise ValueError(msg)
-
-    live_mask_zarr = zarr.create_array(
-        shape=spatial_shape,
-        chunks=get_constrained_chunksize(shape=spatial_shape, dtype=np.bool_, max_bytes=_LIVE_MASK_CHUNK_BYTES),
-        store=None,
-        dtype=bool,
-        fill_value=False,
-        compressors=BloscCodec(cname="zstd"),
-        zarr_format=3,
-    )
-
-    mask_chunks_raw = getattr(trace_mask_array, "chunks", None)
-    mask_chunks = tuple(int(c) for c in mask_chunks_raw) if mask_chunks_raw is not None else None
-    ndim = len(spatial_shape)
-    read_axis, read_step = _compute_read_window(spatial_shape, shard_spatial_shape, mask_chunks, window_bytes)
-    axis_len = spatial_shape[read_axis]
-
-    running_total = 0
-    tasks: list[_ShardExportTask] = []
-    for prefix_idx in np.ndindex(spatial_shape[:read_axis]):
-        prefix_slices = tuple(slice(i, i + 1) for i in prefix_idx)
-        for b0 in range(0, axis_len, read_step):
-            b1 = min(b0 + read_step, axis_len)
-            window_slices = (
-                *prefix_slices,
-                slice(b0, b1),
-                *(slice(0, spatial_shape[d]) for d in range(read_axis + 1, ndim)),
-            )
-            window_live = np.asarray(trace_mask_array[window_slices], dtype=bool)
-            if selection_mask is not None:
-                window_live = window_live & np.asarray(selection_mask[window_slices], dtype=bool)
-            if not np.any(window_live):
-                continue
-
-            live_mask_zarr[window_slices] = window_live
-            window_starts = (*prefix_idx, b0, *((0,) * (ndim - read_axis - 1)))
-            running_total = _emit_window_shard_tasks(
-                window_live,
-                window_starts,
-                shard_spatial_shape,
-                running_total,
-                tasks,
-            )
-
-    return live_mask_zarr, tasks, running_total
-
-
-def _can_spawn_workers(plan: _ExportPlan, initargs: tuple[Any, ...]) -> bool:
+def _can_spawn_workers(plan: _ExportPlan, config: _ExportWorkerConfig) -> bool:
     """Return True when spawned worker processes are appropriate and safe for this run."""
     if plan.num_workers <= 1:
         return False
     if mp.current_process().daemon:
         logger.debug("Current process is daemonic; running sharded export in-process with threads.")
         return False
+    # Spawn must be able to import the entry point. A REPL, notebook or stdin
+    # script may lack a main module path or use a placeholder like '<stdin>'.
+    main_file = getattr(__main__, "__file__", None)
+    if not main_file or not Path(main_file).is_file():
+        logger.debug("No importable main file; running sharded export in-process with threads.")
+        return False
     try:
-        pickle.dumps(initargs)
+        pickle.dumps(config)
     except (pickle.PicklingError, TypeError, AttributeError) as exc:
         logger.warning(
             "Sharded export arguments are not picklable (%s); running in-process with threads.",
@@ -699,33 +424,35 @@ def _run_in_process_tasks(
                 thread_local.segy_factory = factory
             return _export_shard_with_state(state, task, segy_factory=factory)
 
-        executor = ThreadPoolExecutor(max_workers=plan.num_workers)
-        try:
-            futures = [executor.submit(_run_one, task) for task in tasks]
-            for fut in tqdm(as_completed(futures), total=len(tasks), unit="shard", desc="Exporting shards"):
-                traces_written += fut.result()
-        except BaseException:
-            executor.shutdown(wait=True, cancel_futures=True)
-            raise
-        else:
-            executor.shutdown(wait=True)
-        return traces_written
+        return sum(
+            iter_pool(
+                ThreadPoolExecutor(max_workers=plan.num_workers),
+                _run_one,
+                tasks,
+                num_workers=plan.num_workers,
+                total=len(tasks),
+                unit="shard",
+                desc="Exporting shards",
+            )
+        )
     finally:
         numcodecs.blosc.use_threads = prev_use_threads
         numcodecs.blosc.set_nthreads(prev_nthreads)
 
 
-def _run_process_tasks(
+def _run_export_tasks(
     plan: _ExportPlan,
     tasks: list[_ShardExportTask],
-    initargs: tuple[Any, ...],
+    state: _ExportWorkerState,
 ) -> int:
-    """Run shard export tasks across spawned worker processes, cancelling queued work on error."""
+    """Choose the execution policy before opening the pool; never retry failed writes."""
+    if not _can_spawn_workers(plan, state.config):
+        return _run_in_process_tasks(state, tasks, plan)
     return sum(
         iter_spawn_pool(
             num_workers=plan.num_workers,
             initializer=_export_worker_init,
-            initargs=initargs,
+            initargs=(state.config,),
             worker=_export_shard_worker,
             tasks=tasks,
             total=plan.num_tasks,
@@ -735,30 +462,9 @@ def _run_process_tasks(
     )
 
 
-def _run_export_tasks(
-    plan: _ExportPlan,
-    tasks: list[_ShardExportTask],
-    initargs: tuple[Any, ...],
-    in_process_state: _ExportWorkerState,
-) -> int:
-    """Execute export tasks using spawned processes when safe, else in-process threads."""
-    if _can_spawn_workers(plan, initargs):
-        try:
-            return _run_process_tasks(plan, tasks, initargs)
-        except RuntimeError as exc:
-            if "bootstrapping" not in str(exc) and "freeze_support" not in str(exc):
-                raise
-            logger.warning(
-                "Process spawning unavailable in current script context (%s); "
-                "falling back to in-process threads for sharded export.",
-                exc,
-            )
-    return _run_in_process_tasks(in_process_state, tasks, plan)
-
-
 def _resolve_sharded_store(
     zarr_group: zarr_Group,
-) -> tuple[str, zarr_Array, ShardLayout] | None:
+) -> tuple[str, zarr_Array[Any], ShardLayout] | None:
     """Validate MDIO Zarr group eligibility and return ``(var_name, data_array, layout)``."""
     attrs = dict(zarr_group.attrs)
     attributes = attrs.get("attributes")
@@ -776,7 +482,7 @@ def _resolve_sharded_store(
         )
         return None
 
-    data_array = zarr_group[default_variable_name]
+    data_array = zarr_group.get_array(default_variable_name)
     if data_array.shards is None:
         warn_unsharded_obstore_fallback("export", "fsspec/Dask export")
         return None
@@ -864,11 +570,11 @@ def try_export_sharded_to_segy(
     factory, binary_header, text_header_bytes, binary_header_bytes = prepare_segy_file_headers(zarr_group, segy_spec)
 
     # Validate header projection up front before touching output_path.
-    header_array = zarr_group["headers"]
+    header_array = zarr_group.get_array("headers")
     resolve_projected_header_dtype(header_array.dtype, segy_spec)
 
-    live_mask_zarr, tasks, total_live_traces = _plan_live_mask_and_tasks(
-        zarr_group["trace_mask"],
+    tasks, total_live_traces = _plan_live_mask_and_tasks(
+        zarr_group.get_array("trace_mask"),
         selection_mask,
         layout.shard_shape[:-1],
     )
@@ -898,7 +604,6 @@ def try_export_sharded_to_segy(
             input_path=input_path.as_posix(),
             storage_options=storage_options,
             data_variable_name=default_variable_name,
-            live_mask=live_mask_zarr,
             segy_spec=segy_spec,
             binary_header=binary_header,
             output_path=os.fspath(tmp_output),
@@ -913,7 +618,7 @@ def try_export_sharded_to_segy(
             layout=layout,
             segy_factory=factory,
         )
-        traces_written = _run_export_tasks(plan, tasks, (worker_config,), in_process_state)
+        traces_written = _run_export_tasks(plan, tasks, in_process_state)
         if traces_written != total_live_traces:
             msg = f"Sharded export wrote {traces_written} traces, expected {total_live_traces}."
             raise RuntimeError(msg)

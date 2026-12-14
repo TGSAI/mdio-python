@@ -183,4 +183,4 @@ class TestIngestSchemaValidation:
         with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):
             effective = pipeline._validate_ingest_schema(schema, client="obstore")
         assert effective is None
-        assert any("working on this implementation" in rec.message for rec in caplog.records)
+        assert "unsharded" in caplog.text

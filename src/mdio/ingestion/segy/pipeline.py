@@ -153,9 +153,9 @@ def segy_to_mdio(  # noqa: PLR0913
         overwrite: Whether to overwrite existing output.
         grid_overrides: Grid override configuration.
         segy_header_overrides: Specific header overrides.
-        client: Storage backend client. ``None`` (default) uses standard fsspec/Zarr writes;
-            ``"obstore"`` opts into the experimental streaming ``obstore`` writer for sharded
-            Zarr v3 stores (warns and falls back when ineligible, e.g. unsharded stores).
+        client: ``None`` uses fsspec/Zarr. For sharded Zarr v3 stores, ``"obstore"`` enables
+            experimental direct SEG-Y range reads and streaming shard writes. Ineligible
+            inputs or outputs fall back to the standard backend with a warning.
 
     Raises:  # noqa: DOC502
         FileExistsError: If output path exists and overwrite is False.
@@ -184,6 +184,7 @@ def segy_to_mdio(  # noqa: PLR0913
         "spec": segy_spec,
         "settings": SegyFileSettings(storage_options=input_path.storage_options),
         "header_overrides": segy_header_overrides,
+        "use_obstore": effective_client == OBSTORE_CLIENT,
     }
     segy_file_info = get_segy_file_info(segy_file_kwargs)
 

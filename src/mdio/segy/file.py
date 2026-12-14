@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
-import atexit
-import logging
-import os
-import threading
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
+from typing import NotRequired
 from typing import TypedDict
 
 import fsspec
@@ -17,21 +14,19 @@ from fsspec.utils import get_protocol
 from segy import SegyFile
 from segy.config import SegyFileSettings
 
+from mdio.segy._async import start_async_loop
+from mdio.segy._obstore import open_range_reader
 from mdio.segy.scalar import _get_coordinate_scalar
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from numpy import int32
     from numpy.typing import NDArray
+    from obstore import Bytes
     from segy.config import SegyHeaderOverrides
     from segy.schema.segy import SegySpec
-
-
-logger = logging.getLogger(__name__)
-
-# Timeout in seconds for stopping async event loop threads during cleanup
-MDIO_ASYNCIO_THREAD_STOP_TIMEOUT = 5.0
 
 
 class SegyFileArguments(TypedDict):
@@ -41,6 +36,7 @@ class SegyFileArguments(TypedDict):
     spec: SegySpec | None
     settings: SegyFileSettings | None
     header_overrides: SegyHeaderOverrides | None
+    use_obstore: NotRequired[bool]
 
 
 @dataclass
@@ -50,70 +46,9 @@ class SegyFileInfo:
     num_traces: int
     sample_labels: NDArray[int32]
     text_header: str
-    binary_header_dict: dict
+    binary_header_dict: dict[str, int]
     raw_binary_headers: bytes
     coordinate_scalar: int
-
-
-def _start_asyncio_loop(segy_file_kwargs: SegyFileArguments) -> None:
-    """Start asyncio event loop for async filesystems.
-
-    If the filesystem is async (e.g., S3, GCS, Azure), creates a new event loop
-    in a daemon thread and injects it into the storage options.
-
-    Args:
-        segy_file_kwargs: SEG-Y file arguments that will be modified to include the loop.
-    """
-    protocol = get_protocol(str(segy_file_kwargs["url"]))
-    # Get the filesystem class without instantiating it
-    fs_class = fsspec.get_filesystem_class(protocol)
-    # Only create event loop for async filesystems
-    is_async = issubclass(fs_class, AsyncFileSystem)
-    if not is_async:
-        return
-
-    # Create a new event loop and thread to run it in a daemon thread.
-    loop_asyncio = asyncio.new_event_loop()
-    th_asyncio = threading.Thread(
-        target=loop_asyncio.run_forever,
-        name=f"mdio-{os.getpid()}",
-        daemon=True,
-    )
-    th_asyncio.start()
-
-    # Add the loop to the storage options to pass as a parameter to AsyncFileSystem.
-    # Create a new settings object to avoid modifying the original (which may be shared).
-    old_settings = segy_file_kwargs.get("settings") or SegyFileSettings()
-    storage_options = {**(old_settings.storage_options or {}), "loop": loop_asyncio}
-    segy_file_kwargs["settings"] = SegyFileSettings(
-        endianness=old_settings.endianness,
-        storage_options=storage_options,
-    )
-
-    # Register a function to stop the event loop and join the thread.
-    atexit.register(_stop_asyncio_loop, loop_asyncio, th_asyncio)
-
-
-def _stop_asyncio_loop(loop_asyncio: asyncio.AbstractEventLoop, th_asyncio: threading.Thread) -> None:
-    """Stop the asyncio event loop and join the thread.
-
-    Args:
-        loop_asyncio: The asyncio event loop to stop.
-        th_asyncio: The thread running the event loop.
-    """
-    if loop_asyncio.is_running():
-        loop_asyncio.call_soon_threadsafe(loop_asyncio.stop)
-
-    th_asyncio.join(timeout=MDIO_ASYNCIO_THREAD_STOP_TIMEOUT)
-
-    if th_asyncio.is_alive():
-        # Thread did not terminate within timeout, but daemon threads will be
-        # terminated by Python interpreter on exit anyway
-        logger.warning(
-            "Async event loop thread '%s' did not terminate within %s seconds",
-            th_asyncio.name,
-            MDIO_ASYNCIO_THREAD_STOP_TIMEOUT,
-        )
 
 
 class SegyFileWrapper(SegyFile):
@@ -130,6 +65,7 @@ class SegyFileWrapper(SegyFile):
         spec: SEG-Y specification.
         settings: SEG-Y settings.
         header_overrides: SEG-Y header overrides.
+        use_obstore: Use direct range reads for bulk trace and cloud-native header scans.
     """
 
     def __init__(
@@ -138,15 +74,21 @@ class SegyFileWrapper(SegyFile):
         spec: SegySpec | None = None,
         settings: SegyFileSettings | None = None,
         header_overrides: SegyHeaderOverrides | None = None,
-    ):
-        args = SegyFileArguments(
-            url=url,
-            spec=spec,
-            settings=settings,
-            header_overrides=header_overrides,
-        )
-        _start_asyncio_loop(args)
-        super().__init__(**args)
+        *,
+        use_obstore: bool = False,
+    ) -> None:
+        fs_class = fsspec.get_filesystem_class(get_protocol(str(url)))
+        if issubclass(fs_class, AsyncFileSystem):
+            settings = settings or SegyFileSettings()
+            options = {**(settings.storage_options or {}), "loop": start_async_loop("segy")}
+            settings = settings.model_copy(update={"storage_options": options})
+        super().__init__(url=str(url), spec=spec, settings=settings, header_overrides=header_overrides)
+        self._use_obstore = use_obstore
+
+    @cached_property
+    def obstore_reader(self) -> Callable[[list[int], list[int]], list[Bytes]] | None:
+        """Open direct range access once, only in workers actually fetching traces."""
+        return open_range_reader(self.fs, self.url) if self._use_obstore else None
 
 
 def get_segy_file_info(segy_file_kwargs: SegyFileArguments) -> SegyFileInfo:

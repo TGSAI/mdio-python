@@ -9,15 +9,14 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 import numpy as np
-import obstore
 import pytest
 import zarr
 from numpy.testing import assert_array_equal
-from obstore.store import MemoryStore as ObstoreMemoryStore
 from upath import UPath
 from zarr.codecs import BloscCodec
 from zarr.codecs import BytesCodec
 from zarr.codecs import ShardingCodec
+from zarr.errors import ChunkNotFoundError
 from zarr.storage import FsspecStore
 from zarr.storage import LocalStore
 from zarr.storage import MemoryStore as ZarrMemoryStore
@@ -33,14 +32,14 @@ from mdio.ingestion.schema.resolver import SchemaResolver
 from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
 from mdio.segy import _obstore
-from mdio.segy import _shard_writer
+from mdio.segy import _shard_layout
 from mdio.segy import blocked_io
 from mdio.segy._pool import MAX_BLOSC_THREADS_PER_WORKER
 from mdio.segy._pool import WORKER_MEMORY_TOTAL_FRACTION
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import memory_bounded_worker_count
+from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_writer import ShardColumn
-from mdio.segy._shard_writer import ShardLayout
 from mdio.segy._workers import trace_worker_init
 from mdio.segy.file import SegyFileInfo
 
@@ -50,6 +49,9 @@ if TYPE_CHECKING:
     from obstore import AsyncWritableFile
     from obstore.store import ObjectStore
     from zarr.abc.store import Store
+
+obstore = pytest.importorskip("obstore")
+ObstoreMemoryStore = obstore.store.MemoryStore
 
 
 def _make_store(store_kind: str, tmp_path: Path) -> Store:
@@ -140,11 +142,11 @@ class TestShardColumnStoreAgnostic:
                         for cj in range(0, region.shape[1], chunks[1])
                     ]
                     live_blocks = [b for b in blocks if np.any(region[b] != 0.0)]
-                    for idx, block in enumerate(live_blocks):
+                    for block in live_blocks:
                         sub = region[block]
                         live_mask = np.any(sub != 0.0, axis=-1)
                         live = np.nonzero(live_mask)
-                        column.write(block, live, sub[live_mask], finalize=(idx == len(live_blocks) - 1))
+                        column.write(block, live, sub[live_mask])
                     column.flush()
 
         assert_array_equal(arr[:], expected)
@@ -263,7 +265,7 @@ class TestShardColumnStoreAgnostic:
         )
         assert ShardLayout.from_array(valid_sharded) is not None
 
-        monkeypatch.setattr(_shard_writer, "_ZARR_INTERNALS_AVAILABLE", False)
+        monkeypatch.setattr(_shard_layout, "_ZARR_INTERNALS_AVAILABLE", False)
         assert ShardLayout.from_array(valid_sharded) is None
 
     def test_from_array_falls_back_on_partial_zarr_api_drift(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -281,11 +283,35 @@ class TestShardColumnStoreAgnostic:
             msg = "simulated zarr internal API signature change"
             raise AttributeError(msg)
 
-        monkeypatch.setattr(_shard_writer, "evolve_codecs", _broken_evolve)
+        monkeypatch.setattr(_shard_layout, "evolve_codecs", _broken_evolve)
         assert ShardLayout.from_array(valid_sharded) is None
 
-    def test_write_after_flush_or_finalize_raises(self) -> None:
-        """Writing to a ``ShardColumn`` after ``flush()`` or ``finalize=True`` raises."""
+    def test_read_missing_chunks_declines_read_only_but_allows_writes(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Strict ``read_missing_chunks=False`` declines read-only layouts while keeping writes eligible."""
+        store = ZarrObjectStore(ObstoreMemoryStore())
+        strict_arr = zarr.create_array(
+            store=store,
+            shape=(16, 8, 8),
+            chunks=(4, 4, 4),
+            shards=(8, 8, 8),
+            dtype=np.float32,
+            fill_value=0.0,
+            config={"read_missing_chunks": False},
+            zarr_format=3,
+        )
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
+            assert ShardLayout.from_array(strict_arr, read_only=True) is None
+        assert any("read_missing_chunks" in rec.message for rec in caplog.records)
+        assert ShardLayout.from_array(strict_arr) is not None
+        with pytest.raises(ChunkNotFoundError):
+            _ = strict_arr[:]
+        assert ShardLayout.from_array(zarr.open_array(store, mode="r"), read_only=True) is not None
+
+    def test_write_after_flush_or_abort_raises(self) -> None:
+        """Writing to a ``ShardColumn`` after ``flush()`` or ``abort()`` raises."""
         arr = zarr.create_array(
             store=ZarrObjectStore(ObstoreMemoryStore()),
             shape=(8, 8, 8),
@@ -305,194 +331,17 @@ class TestShardColumnStoreAgnostic:
             column.write((slice(0, 4), slice(0, 4)), live, samples)
 
         column2 = ShardColumn(layout, (slice(0, 8), slice(0, 8)), 8)
-        column2.write((slice(0, 4), slice(0, 4)), live, samples, finalize=True)
+        column2.write((slice(0, 4), slice(0, 4)), live, samples)
+        column2.abort()
         with pytest.raises(RuntimeError, match="after flush"):
             column2.write((slice(4, 8), slice(0, 4)), live, samples)
-        column2.flush()
-
-    def test_fsspec_url_and_options_translation(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Cloud ``FsspecStore`` protocols (S3, GCS, Azure) and storage options map cleanly."""
-        captured: list[tuple[str, dict[str, object]]] = []
-
-        def _fake_from_url(url: str, **kwargs: object) -> ObstoreMemoryStore:
-            captured.append((url, kwargs))
-            return ObstoreMemoryStore()
-
-        monkeypatch.setattr(obstore.store, "from_url", _fake_from_url)
-
-        s3_like = SimpleNamespace(
-            path="my-bucket/prefix/ds.mdio",
-            fs=SimpleNamespace(
-                protocol=("s3", "s3a"),
-                storage_options={
-                    "anon": True,
-                    "requester_pays": True,
-                    "client_kwargs": {
-                        "endpoint_url": "http://localhost:9000",
-                        "region_name": "us-east-2",
-                        "verify": False,
-                    },
-                },
-            ),
-        )
-        _obstore._obstore_from_fsspec(s3_like)  # type: ignore[arg-type]
-
-        gcs_like = SimpleNamespace(
-            path="/gcs-bucket/ds.mdio",
-            fs=SimpleNamespace(protocol=("gcs", "gs"), storage_options={"token": "/path/to/sa.json"}),
-        )
-        _obstore._obstore_from_fsspec(gcs_like)  # type: ignore[arg-type]
-
-        gcs_adc = SimpleNamespace(
-            path="gcs-bucket/adc.mdio",
-            fs=SimpleNamespace(
-                protocol=("gcs", "gs"),
-                storage_options={"token": "google_default", "endpoint_url": "http://localhost:4443"},
-            ),
-        )
-        _obstore._obstore_from_fsspec(gcs_adc)  # type: ignore[arg-type]
-
-        azure_like = SimpleNamespace(
-            path="container/ds.mdio",
-            fs=SimpleNamespace(
-                protocol=("abfs", "abfss"),
-                storage_options={"account_name": "acct", "sas_token": "sv=2024", "use_emulator": True},
-            ),
-        )
-        _obstore._obstore_from_fsspec(azure_like)  # type: ignore[arg-type]
-
-        assert captured == [
-            (
-                "s3://my-bucket/prefix/ds.mdio",
-                {
-                    "endpoint": "http://localhost:9000",
-                    "region": "us-east-2",
-                    "skip_signature": True,
-                    "request_payer": True,
-                    "client_options": {"allow_http": True, "allow_invalid_certificates": True},
-                },
-            ),
-            ("gs://gcs-bucket/ds.mdio", {"service_account": "/path/to/sa.json"}),
-            (
-                "gs://gcs-bucket/adc.mdio",
-                {"base_url": "http://localhost:4443", "client_options": {"allow_http": True}},
-            ),
-            (
-                "abfs://container/ds.mdio",
-                {"account_name": "acct", "sas_key": "sv=2024", "use_emulator": True},
-            ),
-        ]
-
-        # Unsupported fsspec options / memory store raise TypeError instead of silently dropping credentials.
-        s3_profile = SimpleNamespace(
-            path="my-bucket/ds.mdio",
-            fs=SimpleNamespace(protocol=("s3",), storage_options={"profile": "custom"}),
-        )
-        with pytest.raises(TypeError, match="profile"):
-            _obstore._obstore_from_fsspec(s3_profile)  # type: ignore[arg-type]
-
-        # Supported S3 s3_additional_kwargs and config_kwargs translate cleanly; unsupported keys fail fast.
-        captured.clear()
-        s3_extra = SimpleNamespace(
-            path="my-bucket/sse#1?.mdio",
-            fs=SimpleNamespace(
-                protocol=("s3",),
-                storage_options={
-                    "client_kwargs": {
-                        "aws_access_key_id": "AKIA",
-                        "aws_secret_access_key": "SECRET",
-                        "aws_session_token": "TOK",
-                        "use_ssl": False,
-                    },
-                    "s3_additional_kwargs": {
-                        "ServerSideEncryption": "aws:kms",
-                        "SSEKMSKeyId": "alias/my-key",
-                        "RequestPayer": "requester",
-                    },
-                    "config_kwargs": {
-                        "signature_version": "unsigned",
-                        "s3": {"addressing_style": "virtual"},
-                    },
-                },
-            ),
-        )
-        _obstore._obstore_from_fsspec(s3_extra)  # type: ignore[arg-type]
-        assert captured == [
-            (
-                "s3://my-bucket/sse%231%3F.mdio",
-                {
-                    "access_key_id": "AKIA",
-                    "secret_access_key": "SECRET",
-                    "session_token": "TOK",
-                    "server_side_encryption": "aws:kms",
-                    "sse_kms_key_id": "alias/my-key",
-                    "request_payer": True,
-                    "skip_signature": True,
-                    "virtual_hosted_style_request": True,
-                    "client_options": {"allow_http": True},
-                },
-            ),
-        ]
-
-        s3_acl = SimpleNamespace(
-            path="my-bucket/acl.mdio",
-            fs=SimpleNamespace(
-                protocol=("s3",),
-                storage_options={"s3_additional_kwargs": {"ACL": "bucket-owner-full-control"}},
-            ),
-        )
-        with pytest.raises(TypeError, match="ACL"):
-            _obstore._obstore_from_fsspec(s3_acl)  # type: ignore[arg-type]
-
-        s3_bad_cfg = SimpleNamespace(
-            path="my-bucket/cfg.mdio",
-            fs=SimpleNamespace(
-                protocol=("s3",),
-                storage_options={"config_kwargs": {"connect_timeout": 30}},
-            ),
-        )
-        with pytest.raises(TypeError, match="connect_timeout"):
-            _obstore._obstore_from_fsspec(s3_bad_cfg)  # type: ignore[arg-type]
-
-        s3_client_cfg = SimpleNamespace(
-            path="my-bucket/cfg.mdio",
-            fs=SimpleNamespace(
-                protocol=("s3",),
-                storage_options={"client_kwargs": {"proxies": {"https": "http://proxy:8080"}}},
-            ),
-        )
-        with pytest.raises(TypeError, match="proxies"):
-            _obstore._obstore_from_fsspec(s3_client_cfg)  # type: ignore[arg-type]
-
-        gcs_req_pays = SimpleNamespace(
-            path="gcs-bucket/ds.mdio",
-            fs=SimpleNamespace(protocol=("gs",), storage_options={"requester_pays": True}),
-        )
-        with pytest.raises(TypeError, match="requester_pays"):
-            _obstore._obstore_from_fsspec(gcs_req_pays)  # type: ignore[arg-type]
-
-        azure_conn_str = SimpleNamespace(
-            path="container/ds.mdio",
-            fs=SimpleNamespace(
-                protocol=("az",), storage_options={"connection_string": "DefaultEndpointsProtocol=https"}
-            ),
-        )
-        with pytest.raises(TypeError, match="connection_string"):
-            _obstore._obstore_from_fsspec(azure_conn_str)  # type: ignore[arg-type]
-
-        mem_store = SimpleNamespace(
-            path="/vol.mdio",
-            fs=SimpleNamespace(protocol="memory", storage_options={}),
-        )
-        with pytest.raises(TypeError, match="MemoryFileSystem"):
-            _obstore._obstore_from_fsspec(mem_store)  # type: ignore[arg-type]
 
 
 class TestShardColumnStreaming:
     """Streaming lifecycle, error propagation, and abort safety."""
 
-    def test_streaming_multi_block_and_finalize_roundtrip(self) -> None:
-        """Streaming across multiple spatial blocks writes incrementally without buffering full shards."""
+    def test_streaming_multi_block_and_flush_roundtrip(self) -> None:
+        """Streaming across multiple spatial blocks writes incrementally and commits on flush."""
         mem = ObstoreMemoryStore()
         arr = zarr.create_array(
             store=ZarrObjectStore(mem),
@@ -515,10 +364,11 @@ class TestShardColumnStreaming:
             column.write((slice(0, 4), slice(0, 4)), live, samples_a)
             # Writers opened lazily for all 12 time shards; nothing committed yet.
             assert all(w is not None for w in column._writers)
-            column.write((slice(4, 8), slice(0, 4)), live, samples_b, finalize=True)
-            # Finalize handed off all writers and index tables immediately.
-            assert all(w is None for w in column._writers)
+            column.write((slice(4, 8), slice(0, 4)), live, samples_b)
+            assert all(w is not None for w in column._writers)
             column.flush()
+            # Flush committed and released all writers and index tables.
+            assert all(w is None for w in column._writers)
 
         assert_array_equal(arr[:4, :4, :], samples_a.reshape((4, 4, 96)))
         assert_array_equal(arr[4:8, :4, :], samples_b.reshape((4, 4, 96)))
@@ -528,7 +378,7 @@ class TestShardColumnStreaming:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A failed shard stream does not commit the failed shard and propagates the error."""
+        """A failed shard stream prevents committing the column and propagates the error."""
         mem = ObstoreMemoryStore()
         arr = zarr.create_array(
             store=ZarrObjectStore(mem),
@@ -566,8 +416,9 @@ class TestShardColumnStreaming:
                 column.flush()
 
         assert any(w._path == "c/0/0/1" and not w.closed for w in writers)
-        with pytest.raises(FileNotFoundError):
-            obstore.head(mem, "c/0/0/1")
+        for key in ("c/0/0/0", "c/0/0/1"):
+            with pytest.raises(FileNotFoundError):
+                obstore.head(mem, key)
 
     def test_context_manager_abort_leaves_no_committed_shards(self, tmp_path: Path) -> None:
         """Exiting ``ShardColumn`` on an exception discards uncommitted shards atomically."""
@@ -597,11 +448,11 @@ class TestShardColumnStreaming:
 
         assert not (target / "c" / "0" / "0" / "0").exists()
 
-    def test_finalize_error_on_later_time_shard_does_not_commit_earlier_shard(
+    def test_write_error_on_later_time_shard_does_not_commit_earlier_shard(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """If time shard 1 failed its previous write, finalize=True does not commit time shard 0."""
+        """If time shard 1 failed its previous write, subsequent writes abort without committing shard 0."""
         mem = ObstoreMemoryStore()
         arr = zarr.create_array(
             store=ZarrObjectStore(mem),
@@ -635,7 +486,7 @@ class TestShardColumnStreaming:
         with ShardColumn(layout, (slice(0, 8), slice(0, 8)), 16) as column:
             column.write((slice(0, 4), slice(0, 4)), live, samples)
             with pytest.raises(RuntimeError, match="simulated write failure"):
-                column.write((slice(4, 8), slice(0, 4)), live, samples, finalize=True)
+                column.write((slice(4, 8), slice(0, 4)), live, samples)
 
         # Neither time shard 0 nor time shard 1 should have been committed.
         for key in ("c/0/0/0", "c/0/0/1"):
@@ -702,7 +553,7 @@ class TestIngestPlanning:
         with caplog.at_level(logging.WARNING, logger="mdio.segy.blocked_io"):
             plan = blocked_io._plan_ingest(unsharded, import_cpus=4, use_obstore=True)
         assert plan.use_obstore is False
-        assert any("working on this implementation" in rec.message for rec in caplog.records)
+        assert "unsharded" in caplog.text
 
         caplog.clear()
         unsupported = zarr.create_array(
@@ -713,7 +564,7 @@ class TestIngestPlanning:
             dtype=np.float32,
             zarr_format=3,
         )
-        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"):
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
             plan_unsupported = blocked_io._plan_ingest(unsupported, import_cpus=4, use_obstore=True)
         assert plan_unsupported.use_obstore is False
         assert any("falling back to standard fsspec path" in rec.message for rec in caplog.records)
@@ -841,12 +692,12 @@ class TestIngestPlanning:
             compressors=None,
             zarr_format=3,
         )
-        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"):
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
             assert ShardLayout.from_array(arr) is None
         assert any("falling back to standard Zarr writes" in rec.message for rec in caplog.records)
 
         caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"):
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
             assert ShardLayout.from_array(arr, read_only=True) is None
         assert any("falling back to standard Zarr reads" in rec.message for rec in caplog.records)
 
