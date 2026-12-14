@@ -15,7 +15,6 @@ import zarr
 from numpy.testing import assert_array_equal
 from obstore.store import MemoryStore as ObstoreMemoryStore
 from upath import UPath
-from xarray import Dataset as xr_Dataset
 from zarr.codecs import BloscCodec
 from zarr.codecs import BytesCodec
 from zarr.codecs import ShardingCodec
@@ -33,10 +32,13 @@ from mdio.ingestion.dataset_factory import build_mdio_dataset
 from mdio.ingestion.schema.resolver import SchemaResolver
 from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
+from mdio.segy import _obstore
 from mdio.segy import _shard_writer
 from mdio.segy import blocked_io
 from mdio.segy._pool import MAX_BLOSC_THREADS_PER_WORKER
 from mdio.segy._pool import WORKER_MEMORY_TOTAL_FRACTION
+from mdio.segy._pool import blosc_threads_per_worker
+from mdio.segy._pool import memory_bounded_worker_count
 from mdio.segy._shard_writer import ShardColumn
 from mdio.segy._shard_writer import ShardLayout
 from mdio.segy._workers import trace_worker_init
@@ -197,7 +199,7 @@ class TestShardColumnStoreAgnostic:
             dtype=np.float32,
             zarr_format=3,
         )
-        monkeypatch.setattr(_shard_writer, "_OBSTORE_AVAILABLE", False)
+        monkeypatch.setattr(_obstore, "_OBSTORE_AVAILABLE", False)
         assert ShardLayout.from_array(unsharded) is None
         with pytest.raises(ImportError, match=r"multidimio\[sharding\]"):
             ShardLayout.from_array(sharded)
@@ -333,13 +335,13 @@ class TestShardColumnStoreAgnostic:
                 },
             ),
         )
-        _shard_writer._obstore_from_fsspec(s3_like)  # type: ignore[arg-type]
+        _obstore._obstore_from_fsspec(s3_like)  # type: ignore[arg-type]
 
         gcs_like = SimpleNamespace(
             path="/gcs-bucket/ds.mdio",
             fs=SimpleNamespace(protocol=("gcs", "gs"), storage_options={"token": "/path/to/sa.json"}),
         )
-        _shard_writer._obstore_from_fsspec(gcs_like)  # type: ignore[arg-type]
+        _obstore._obstore_from_fsspec(gcs_like)  # type: ignore[arg-type]
 
         gcs_adc = SimpleNamespace(
             path="gcs-bucket/adc.mdio",
@@ -348,7 +350,7 @@ class TestShardColumnStoreAgnostic:
                 storage_options={"token": "google_default", "endpoint_url": "http://localhost:4443"},
             ),
         )
-        _shard_writer._obstore_from_fsspec(gcs_adc)  # type: ignore[arg-type]
+        _obstore._obstore_from_fsspec(gcs_adc)  # type: ignore[arg-type]
 
         azure_like = SimpleNamespace(
             path="container/ds.mdio",
@@ -357,7 +359,7 @@ class TestShardColumnStoreAgnostic:
                 storage_options={"account_name": "acct", "sas_token": "sv=2024", "use_emulator": True},
             ),
         )
-        _shard_writer._obstore_from_fsspec(azure_like)  # type: ignore[arg-type]
+        _obstore._obstore_from_fsspec(azure_like)  # type: ignore[arg-type]
 
         assert captured == [
             (
@@ -387,15 +389,21 @@ class TestShardColumnStoreAgnostic:
             fs=SimpleNamespace(protocol=("s3",), storage_options={"profile": "custom"}),
         )
         with pytest.raises(TypeError, match="profile"):
-            _shard_writer._obstore_from_fsspec(s3_profile)  # type: ignore[arg-type]
+            _obstore._obstore_from_fsspec(s3_profile)  # type: ignore[arg-type]
 
         # Supported S3 s3_additional_kwargs and config_kwargs translate cleanly; unsupported keys fail fast.
         captured.clear()
         s3_extra = SimpleNamespace(
-            path="my-bucket/sse.mdio",
+            path="my-bucket/sse#1?.mdio",
             fs=SimpleNamespace(
                 protocol=("s3",),
                 storage_options={
+                    "client_kwargs": {
+                        "aws_access_key_id": "AKIA",
+                        "aws_secret_access_key": "SECRET",
+                        "aws_session_token": "TOK",
+                        "use_ssl": False,
+                    },
                     "s3_additional_kwargs": {
                         "ServerSideEncryption": "aws:kms",
                         "SSEKMSKeyId": "alias/my-key",
@@ -408,16 +416,20 @@ class TestShardColumnStoreAgnostic:
                 },
             ),
         )
-        _shard_writer._obstore_from_fsspec(s3_extra)  # type: ignore[arg-type]
+        _obstore._obstore_from_fsspec(s3_extra)  # type: ignore[arg-type]
         assert captured == [
             (
-                "s3://my-bucket/sse.mdio",
+                "s3://my-bucket/sse%231%3F.mdio",
                 {
+                    "access_key_id": "AKIA",
+                    "secret_access_key": "SECRET",
+                    "session_token": "TOK",
                     "server_side_encryption": "aws:kms",
                     "sse_kms_key_id": "alias/my-key",
                     "request_payer": True,
                     "skip_signature": True,
                     "virtual_hosted_style_request": True,
+                    "client_options": {"allow_http": True},
                 },
             ),
         ]
@@ -430,7 +442,7 @@ class TestShardColumnStoreAgnostic:
             ),
         )
         with pytest.raises(TypeError, match="ACL"):
-            _shard_writer._obstore_from_fsspec(s3_acl)  # type: ignore[arg-type]
+            _obstore._obstore_from_fsspec(s3_acl)  # type: ignore[arg-type]
 
         s3_bad_cfg = SimpleNamespace(
             path="my-bucket/cfg.mdio",
@@ -440,7 +452,24 @@ class TestShardColumnStoreAgnostic:
             ),
         )
         with pytest.raises(TypeError, match="connect_timeout"):
-            _shard_writer._obstore_from_fsspec(s3_bad_cfg)  # type: ignore[arg-type]
+            _obstore._obstore_from_fsspec(s3_bad_cfg)  # type: ignore[arg-type]
+
+        s3_client_cfg = SimpleNamespace(
+            path="my-bucket/cfg.mdio",
+            fs=SimpleNamespace(
+                protocol=("s3",),
+                storage_options={"client_kwargs": {"proxies": {"https": "http://proxy:8080"}}},
+            ),
+        )
+        with pytest.raises(TypeError, match="proxies"):
+            _obstore._obstore_from_fsspec(s3_client_cfg)  # type: ignore[arg-type]
+
+        gcs_req_pays = SimpleNamespace(
+            path="gcs-bucket/ds.mdio",
+            fs=SimpleNamespace(protocol=("gs",), storage_options={"requester_pays": True}),
+        )
+        with pytest.raises(TypeError, match="requester_pays"):
+            _obstore._obstore_from_fsspec(gcs_req_pays)  # type: ignore[arg-type]
 
         azure_conn_str = SimpleNamespace(
             path="container/ds.mdio",
@@ -449,14 +478,14 @@ class TestShardColumnStoreAgnostic:
             ),
         )
         with pytest.raises(TypeError, match="connection_string"):
-            _shard_writer._obstore_from_fsspec(azure_conn_str)  # type: ignore[arg-type]
+            _obstore._obstore_from_fsspec(azure_conn_str)  # type: ignore[arg-type]
 
         mem_store = SimpleNamespace(
             path="/vol.mdio",
             fs=SimpleNamespace(protocol="memory", storage_options={}),
         )
         with pytest.raises(TypeError, match="MemoryFileSystem"):
-            _shard_writer._obstore_from_fsspec(mem_store)  # type: ignore[arg-type]
+            _obstore._obstore_from_fsspec(mem_store)  # type: ignore[arg-type]
 
 
 class TestShardColumnStreaming:
@@ -568,6 +597,51 @@ class TestShardColumnStreaming:
 
         assert not (target / "c" / "0" / "0" / "0").exists()
 
+    def test_finalize_error_on_later_time_shard_does_not_commit_earlier_shard(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If time shard 1 failed its previous write, finalize=True does not commit time shard 0."""
+        mem = ObstoreMemoryStore()
+        arr = zarr.create_array(
+            store=ZarrObjectStore(mem),
+            shape=(8, 8, 16),
+            chunks=(4, 4, 4),
+            shards=(8, 8, 8),
+            dtype=np.float32,
+            fill_value=0.0,
+            compressors=None,
+            zarr_format=3,
+        )
+        layout = ShardLayout.from_array(arr)
+        assert layout is not None
+
+        real_open = obstore.open_writer_async
+
+        def _wrapped_open(
+            store: ObjectStore,
+            path: str,
+            *,
+            buffer_size: int = 5 * 1024 * 1024,
+            max_concurrency: int = 4,
+        ) -> _FailingAsyncWriter:
+            inner = real_open(store, path, buffer_size=buffer_size, max_concurrency=max_concurrency)
+            return _FailingAsyncWriter(inner, path, fail_suffix="c/0/0/1")
+
+        monkeypatch.setattr(obstore, "open_writer_async", _wrapped_open)
+        live = np.nonzero(np.ones((4, 4), dtype=bool))
+        samples = np.ones((16, 16), dtype=np.float32)
+
+        with ShardColumn(layout, (slice(0, 8), slice(0, 8)), 16) as column:
+            column.write((slice(0, 4), slice(0, 4)), live, samples)
+            with pytest.raises(RuntimeError, match="simulated write failure"):
+                column.write((slice(4, 8), slice(0, 4)), live, samples, finalize=True)
+
+        # Neither time shard 0 nor time shard 1 should have been committed.
+        for key in ("c/0/0/0", "c/0/0/1"):
+            with pytest.raises(FileNotFoundError):
+                obstore.head(mem, key)
+
 
 class TestIngestPlanning:
     """Ingest worker planning and host RAM capping."""
@@ -644,30 +718,22 @@ class TestIngestPlanning:
         assert plan_unsupported.use_obstore is False
         assert any("falling back to standard fsspec path" in rec.message for rec in caplog.records)
 
-    def test_bounds_workers_under_tight_memory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_bounds_workers_under_tight_memory(self) -> None:
         """High per-worker memory caps requested workers against available RAM."""
-        monkeypatch.setattr(
-            blocked_io,
-            "virtual_memory",
-            lambda: SimpleNamespace(total=4 * 1024**3, available=2 * 1024**3),
-        )
+        memory = SimpleNamespace(total=4 * 1024**3, available=2 * 1024**3)
         worker_bytes = blocked_io._direct_shard_worker_bytes(
             worker_block=(256, 256, 1000),
             dtype=np.dtype("float32"),
             inner_chunks=(128, 128, 128),
             shards=(256, 256, 256),
         )
-        bounded = blocked_io._memory_bounded_worker_count(16, worker_bytes)
+        bounded = memory_bounded_worker_count(16, worker_bytes, memory=memory, label="sharded import")
         assert 1 <= bounded < 16
 
-    def test_returns_at_least_one_worker_even_if_budget_tiny(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_returns_at_least_one_worker_even_if_budget_tiny(self) -> None:
         """Even under extreme memory pressure, at least one worker runs."""
-        monkeypatch.setattr(
-            blocked_io,
-            "virtual_memory",
-            lambda: SimpleNamespace(total=256 * 1024**2, available=128 * 1024**2),
-        )
-        assert blocked_io._memory_bounded_worker_count(8, 2 * 1024**3) == 1
+        memory = SimpleNamespace(total=256 * 1024**2, available=128 * 1024**2)
+        assert memory_bounded_worker_count(8, 2 * 1024**3, memory=memory, label="sharded import") == 1
 
     def test_direct_shard_worker_bytes_fits_streaming_budget(self) -> None:
         """Streaming per-worker memory is bounded by part buffers and fits 16 workers on 32 GiB RAM."""
@@ -680,6 +746,21 @@ class TestIngestPlanning:
         dense_bytes = blocked_io._dense_worker_bytes((256, 256, 3601), np.dtype("float32"))
         assert worker_bytes < dense_bytes // 3
         assert 16 * worker_bytes <= int(32 * 1024**3 * WORKER_MEMORY_TOTAL_FRACTION)
+
+        # Clamping spatial inner chunks to effective worker block prevents overestimating small datasets.
+        small_bytes = blocked_io._direct_shard_worker_bytes(
+            worker_block=(8, 8, 1000),
+            dtype=np.dtype("float32"),
+            inner_chunks=(128, 128, 128),
+            shards=(256, 256, 256),
+        )
+        full_chunk_bytes = blocked_io._direct_shard_worker_bytes(
+            worker_block=(128, 128, 1000),
+            dtype=np.dtype("float32"),
+            inner_chunks=(128, 128, 128),
+            shards=(256, 256, 256),
+        )
+        assert small_bytes < full_chunk_bytes
 
     def test_blosc_threads_absorb_spare_cores_when_throttled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Spare CPU cores are assigned to C-Blosc (capped at 4) when workers < import_cpus."""
@@ -712,7 +793,7 @@ class TestIngestPlanning:
         assert plan_tight.blosc_threads == MAX_BLOSC_THREADS_PER_WORKER
 
         # Unthrottled full pool -> 1 Blosc thread per worker.
-        assert blocked_io._blosc_threads_per_worker(import_cpus=16, num_workers=16) == 1
+        assert blosc_threads_per_worker(total_cpus=16, num_workers=16) == 1
 
     def test_mdio_sharded_dataset_uses_direct_shard_layout(self, tmp_path: Path) -> None:
         """CI guard: default MDIO sharded datasets must stay on the fast ShardLayout path."""
@@ -764,6 +845,11 @@ class TestIngestPlanning:
             assert ShardLayout.from_array(arr) is None
         assert any("falling back to standard Zarr writes" in rec.message for rec in caplog.records)
 
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_writer"):
+            assert ShardLayout.from_array(arr, read_only=True) is None
+        assert any("falling back to standard Zarr reads" in rec.message for rec in caplog.records)
+
     def test_serialize_releases_parent_intermediates_before_to_zarr(
         self,
         tmp_path: Path,
@@ -805,8 +891,7 @@ class TestIngestPlanning:
         def _fake_to_zarr(**kwargs: object) -> None:
             observed["live_mask"] = grid.live_mask
             observed["non_dim_coords_len"] = len(non_dim_coords)
-            dataset = kwargs["dataset"]
-            observed["has_trace_mask"] = isinstance(dataset, xr_Dataset) and "trace_mask" in dataset
+            observed["passed_dataset"] = "dataset" in kwargs
 
         monkeypatch.setattr(blocked_io, "to_zarr", _fake_to_zarr)
         serialize_to_mdio(
@@ -818,7 +903,7 @@ class TestIngestPlanning:
             segy_file_kwargs={},  # type: ignore[typeddict-item]
             output_path=UPath(tmp_path / "release_test.mdio"),
         )
-        assert observed == {"live_mask": None, "non_dim_coords_len": 0, "has_trace_mask": False}
+        assert observed == {"live_mask": None, "non_dim_coords_len": 0, "passed_dataset": False}
 
     def test_trace_worker_init_fails_fast_when_obstore_array_ineligible(self, tmp_path: Path) -> None:
         """Workers refuse silent fallback to dense Zarr writes when ``use_obstore=True`` fails."""

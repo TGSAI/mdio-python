@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from segy import SegyFile
 from segy.arrays import HeaderArray
 from zarr import open_group as zarr_open_group
 
@@ -102,7 +101,7 @@ def header_scan_worker(
 class _WorkerState:
     """Per-process handles initialized once by :func:`trace_worker_init`."""
 
-    segy_file: SegyFile
+    segy_file: SegyFileWrapper
     data_array: zarr_Array
     header_array: zarr_Array | None
     raw_header_array: zarr_Array | None
@@ -217,7 +216,7 @@ def trace_worker_init(  # noqa: PLR0913
             msg = f"Expected obstore-eligible sharded Zarr v3 array for {data_variable_name!r} inside ingest worker."
             raise RuntimeError(msg)
     _worker_state = _WorkerState(
-        segy_file=SegyFile(**segy_file_kwargs),
+        segy_file=SegyFileWrapper(**segy_file_kwargs),
         data_array=data_array,
         header_array=zarr_group.get("headers"),
         raw_header_array=zarr_group.get("raw_headers"),
@@ -267,14 +266,14 @@ def _write_sharded_region(
     return chunk_stats
 
 
-def trace_worker(region: dict[str, slice]) -> list[ChunkStats]:
+def trace_worker(region_slices: tuple[slice, ...]) -> list[ChunkStats]:
     """Writes a subset of traces from a region of the dataset of Zarr file.
 
     Reads its shared inputs (SEG-Y handle, Zarr arrays, grid map) from the per-process state set up
-    by `trace_worker_init`, so only the lightweight `region` is pickled per block.
+    by `trace_worker_init`, so only the lightweight `region_slices` tuple is pickled per block.
 
     Args:
-        region: Region of the dataset to write to.
+        region_slices: Per-dimension slices of the dataset region to write to.
 
     Returns:
         Per-chunk :class:`ChunkStats` list for order-independent merging across chunks.
@@ -287,7 +286,6 @@ def trace_worker(region: dict[str, slice]) -> list[ChunkStats]:
         raise RuntimeError(msg)
     state = _worker_state
 
-    region_slices = tuple(region.values())
     spatial_slices = region_slices[:-1]  # minus last (vertical) axis
     local_grid_map = state.grid_map[spatial_slices]
 

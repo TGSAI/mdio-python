@@ -6,10 +6,12 @@ import logging
 from typing import TYPE_CHECKING
 
 import numpy as np
+import zarr
 from segy.config import SegyFileSettings
 
 from mdio.api.io import _normalize_path
 from mdio.constants import OBSTORE_CLIENT
+from mdio.constants import ZarrFormat
 from mdio.converters.exceptions import GridTraceCountError
 from mdio.core.grid import Grid
 from mdio.ingestion.dataset_factory import build_mdio_dataset
@@ -24,7 +26,7 @@ from mdio.ingestion.segy.reader import read_index_headers
 from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
-from mdio.segy._shard_writer import require_obstore
+from mdio.segy._obstore import validate_obstore_client
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
 from mdio.segy.utilities import build_mdio_header_type
@@ -118,13 +120,24 @@ def _build_grid(dimensions: list[Dimension], indexed_headers: np.ndarray, num_tr
     return grid
 
 
-def _validate_ingest_client(client: Literal["obstore"] | None) -> None:
-    """Validate the optional ingestion ``client`` selector and check dependencies."""
-    if client is not None and client != OBSTORE_CLIENT:
-        msg = f"Unsupported client {client!r}. Expected None or {OBSTORE_CLIENT!r}."
+def _validate_ingest_schema(
+    schema: ResolvedSchema,
+    client: Literal["obstore"] | None,
+) -> Literal["obstore"] | None:
+    """Fail fast on schema/store mismatches before scanning SEG-Y headers."""
+    if schema.shard_shape is not None and zarr.config.get("default_zarr_format") == ZarrFormat.V2:
+        msg = (
+            f"Variable {schema.default_variable_name!r} requests Zarr v3 sharding, "
+            "but the configured store format is v2."
+        )
         raise ValueError(msg)
-    if client == OBSTORE_CLIENT:
-        require_obstore()
+    if client == OBSTORE_CLIENT and schema.shard_shape is None:
+        logger.warning(
+            "Experimental 'obstore' ingestion is not yet supported for unsharded arrays "
+            "(we are working on this implementation); falling back to standard fsspec/Zarr writes."
+        )
+        return None
+    return client
 
 
 def segy_to_mdio(  # noqa: PLR0913
@@ -158,10 +171,17 @@ def segy_to_mdio(  # noqa: PLR0913
             calculated dimensions are missing.
         GridTraceCountError: If built grid live trace count does not match SEG-Y file trace count.
     """
-    _validate_ingest_client(client)
+    validate_obstore_client(client)
 
     validate_overrides_for_template(grid_overrides, mdio_template)
     validate_spec_in_template(segy_spec, mdio_template)
+
+    # Grid overrides are SEG-Y specific: the registry maps them to a schema reshape that the
+    # format-agnostic resolver then applies. Resolve before file I/O so invalid shard/format
+    # configurations fail fast before scanning SEG-Y headers.
+    schema_effect = IndexStrategyRegistry().schema_effect(grid_overrides)
+    schema = SchemaResolver().resolve(mdio_template, schema_effect)
+    effective_client = _validate_ingest_schema(schema, client)
 
     input_path = _normalize_path(input_path)
     output_path = _resolve_output_path(output_path, overwrite)
@@ -176,11 +196,6 @@ def segy_to_mdio(  # noqa: PLR0913
 
     spatial_unit = get_spatial_coordinate_unit(segy_file_info)
     units = resolve_units(mdio_template, spatial_unit)
-
-    # Grid overrides are SEG-Y specific: the registry maps them to a schema reshape that the
-    # format-agnostic resolver then applies.
-    schema_effect = IndexStrategyRegistry().schema_effect(grid_overrides)
-    schema = SchemaResolver().resolve(mdio_template, schema_effect)
 
     indexed_headers, dimensions = read_index_headers(
         segy_file_kwargs=segy_file_kwargs,
@@ -198,7 +213,7 @@ def segy_to_mdio(  # noqa: PLR0913
     del indexed_headers
 
     header_dtype = build_mdio_header_type(segy_spec)
-    extra_variables = build_raw_header_variables(schema)
+    extra_variables = build_raw_header_variables(schema, sizes=grid.shape)
     mdio_ds = build_mdio_dataset(
         schema=schema,
         sizes=grid.shape,
@@ -216,5 +231,5 @@ def segy_to_mdio(  # noqa: PLR0913
         file_info=segy_file_info,
         segy_file_kwargs=segy_file_kwargs,
         output_path=output_path,
-        client=client,
+        client=effective_client,
     )

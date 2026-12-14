@@ -23,7 +23,7 @@ class TestSeismicTemplates:
         template = Seismic2DPostStackTemplate("time")
         template.build_dataset("test", (50, 50))
 
-        with pytest.raises(ValueError, match="Chunk shape.*has.*dimensions, expected"):
+        with pytest.raises(ValueError, match="chunk_shape.*has.*dimensions, expected"):
             template.full_chunk_shape = (32, 32, 32)
 
     def test_chunk_shape_with_minus_one_before_build(self) -> None:
@@ -55,11 +55,11 @@ class TestSeismicTemplates:
         template.build_dataset("test", (50, 50))
 
         # Test rejection of 0
-        with pytest.raises(ValueError, match="Chunk size must be positive integer or -1"):
+        with pytest.raises(ValueError, match="chunk_shape.*must contain positive integers or -1"):
             template.full_chunk_shape = (32, 0)
 
         # Test rejection of negative values other than -1
-        with pytest.raises(ValueError, match="Chunk size must be positive integer or -1"):
+        with pytest.raises(ValueError, match="chunk_shape.*must contain positive integers or -1"):
             template.full_chunk_shape = (32, -2)
 
         # Test that positive values and -1 are accepted
@@ -130,3 +130,21 @@ class TestSeismicTemplates:
         dataset = template.build_dataset("Line", sizes=(4, 8))
 
         assert dataset.metadata.crs == "EPSG:32610"
+
+    def test_build_dataset_respects_overridden_full_chunk_shape(self) -> None:
+        """Subclasses overriding ``full_chunk_shape`` have that shape applied to the data variable."""
+
+        class _CustomChunkTemplate(Seismic2DPostStackTemplate):
+            @property
+            def full_chunk_shape(self) -> tuple[int, ...]:
+                return (16, 32)
+
+            @full_chunk_shape.setter
+            def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
+                self._var_chunk_shape = shape
+
+        dataset = _CustomChunkTemplate("time").build_dataset("Custom", sizes=(50, 64))
+        amp = next(v for v in dataset.variables if v.name == "amplitude")
+        assert amp.metadata is not None
+        assert amp.metadata.chunk_grid is not None
+        assert amp.metadata.chunk_grid.configuration.chunk_shape == (16, 32)

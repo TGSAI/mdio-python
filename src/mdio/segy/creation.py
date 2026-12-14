@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +30,35 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+_LOCAL_PROTOCOLS = ("", "file", "local")
+
+
+def validate_local_output_path(output_path: UPath) -> Path | None:
+    """Resolve a local ``UPath`` to a :class:`Path` and fail fast on invalid targets.
+
+    Returns ``None`` for non-local protocols so callers can route remote targets appropriately.
+
+    Args:
+        output_path: Universal path pointing to a SEG-Y output target.
+
+    Returns:
+        Resolved local :class:`Path`, or ``None`` if ``output_path`` is non-local.
+
+    Raises:
+        IsADirectoryError: If a local ``output_path`` points to an existing directory.
+        FileNotFoundError: If a local ``output_path`` has a non-existent parent directory.
+    """
+    if output_path.protocol not in _LOCAL_PROTOCOLS:
+        return None
+    local_output = output_path.path if output_path.protocol in ("file", "local") else os.fspath(output_path)
+    output_file = Path(local_output)
+    if output_file.is_dir():
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(output_file))
+    if not output_file.parent.exists():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(output_file.parent))
+    return output_file
 
 
 def _ensure_exportable_text_header(text_header: str) -> str:

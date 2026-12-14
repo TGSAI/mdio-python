@@ -321,16 +321,7 @@ class AbstractDatasetTemplate(ABC):
     @full_chunk_shape.setter
     def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
         """Sets the chunk shape for the variables."""
-        if len(shape) != len(self._dim_names):
-            msg = f"Chunk shape {shape} has {len(shape)} dimensions, expected {len(self._dim_names)}"
-            raise ValueError(msg)
-
-        # Validate that all values are positive integers or -1
-        for chunk_size in shape:
-            if chunk_size != -1 and chunk_size <= 0:
-                msg = f"Chunk size must be positive integer or -1, got {chunk_size}"
-                raise ValueError(msg)
-
+        validate_shape(shape, "chunk_shape", expected_ndim=len(self._dim_names), allow_placeholder=True)
         self._var_chunk_shape = shape
 
     @property
@@ -463,7 +454,7 @@ class AbstractDatasetTemplate(ABC):
         A virtual method that can be overwritten by subclasses to add custom variables.
         Uses the class field 'builder' to add variables to the dataset.
         """
-        chunk_grid = RegularChunkGrid.resolved(self._var_chunk_shape, self._var_shard_shape, self._dim_sizes)
+        chunk_grid = RegularChunkGrid.resolved(self.full_chunk_shape, self.full_shard_shape, self._dim_sizes)
         unit = self.get_unit_by_key(self._default_variable_name)
         self._builder.add_variable(
             name=self.default_variable_name,

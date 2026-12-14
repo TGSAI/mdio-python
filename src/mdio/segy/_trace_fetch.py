@@ -15,13 +15,37 @@ import numpy as np
 from segy.arrays import HeaderArray
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from segy import SegyFile
 
 # One range request is at most 8 MiB of whole traces.
 FETCH_REQUEST_BYTES = 8 * 1024**2
-# Range requests issued per `fs.cat_ranges` batch (executed concurrently on async filesystems
-# such as s3fs), bounding peak raw-blob memory to FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES.
-FETCH_BATCH_REQUESTS = 8
+# Peak raw-blob byte budget per `fs.cat_ranges` batch (64 MiB). Packing runs by byte budget keeps
+# contiguous 8 MiB reads at 8 concurrent requests while letting smaller non-contiguous runs
+# pipeline together inside async filesystems (e.g. s3fs) without extra round-trip barriers.
+FETCH_BATCH_BYTES = 8 * FETCH_REQUEST_BYTES
+
+
+def _iter_run_batches(
+    runs: list[tuple[int, int]],
+    itemsize: int,
+    max_bytes: int = FETCH_BATCH_BYTES,
+) -> Iterator[list[tuple[int, int]]]:
+    """Group ``(row, count)`` runs into batches whose combined raw bytes fit within ``max_bytes``."""
+    batch: list[tuple[int, int]] = []
+    batch_bytes = 0
+    for run in runs:
+        run_bytes = run[1] * itemsize
+        if batch and batch_bytes + run_bytes > max_bytes:
+            yield batch
+            batch = [run]
+            batch_bytes = run_bytes
+        else:
+            batch.append(run)
+            batch_bytes += run_bytes
+    if batch:
+        yield batch
 
 
 def plan_trace_runs(sorted_traces: np.ndarray, max_traces: int) -> list[tuple[int, int]]:
@@ -56,7 +80,7 @@ def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> He
     """Stream contiguous trace ranges and decode only trace headers without decoding samples.
 
     Preserves cloud-native contiguous ~8 MiB range reads while bounding raw resident memory to
-    one batch (``FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES``) and avoiding full-block
+    one batch (``FETCH_BATCH_BYTES``) and avoiding full-block
     concatenation, fancy-index copies, and throwaway sample decoding.
 
     Args:
@@ -95,8 +119,7 @@ def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> He
     step = max(1, FETCH_REQUEST_BYTES // itemsize)
     runs = [(row, min(step, n_traces - row)) for row in range(0, n_traces, step)]
 
-    for batch_start in range(0, len(runs), FETCH_BATCH_REQUESTS):
-        batch = runs[batch_start : batch_start + FETCH_BATCH_REQUESTS]
+    for batch in _iter_run_batches(runs, itemsize):
         starts = [trace_offset + (start_idx + row) * itemsize for row, _ in batch]
         ends = [start + count * itemsize for start, (_, count) in zip(starts, batch, strict=True)]
         blobs = _read_ranges(segy_file, starts, ends)
@@ -166,8 +189,7 @@ def fetch_traces(
     decoded_dtype: np.dtype[Any] = trace_dtype
     out_traces: np.ndarray | None = None
 
-    for batch_start in range(0, len(runs), FETCH_BATCH_REQUESTS):
-        batch = runs[batch_start : batch_start + FETCH_BATCH_REQUESTS]
+    for batch in _iter_run_batches(runs, itemsize):
         starts = [trace_offset + int(sorted_traces[row]) * itemsize for row, _ in batch]
         ends = [start + count * itemsize for start, (_, count) in zip(starts, batch, strict=True)]
         blobs = _read_ranges(segy_file, starts, ends)

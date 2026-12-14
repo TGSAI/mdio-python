@@ -82,6 +82,12 @@ def validate_chunk_and_shard_shapes(
         raise ValueError(msg)
     validate_shape(shard_shape, "shard_shape", allow_placeholder=allow_placeholder)
     for shard_size, chunk_size in zip(shard_shape, chunk_shape, strict=True):
+        if chunk_size == -1 and shard_size > 0:
+            msg = (
+                f"shard_shape {shard_shape} cannot use concrete extent {shard_size} on an axis where "
+                f"chunk_shape {chunk_shape} is -1 (full axis); use -1 for shard_shape on that axis."
+            )
+            raise ValueError(msg)
         if shard_size > 0 and chunk_size > 0 and shard_size % chunk_size != 0:
             msg = (
                 f"shard_shape {shard_shape} must be a positive integer multiple of "

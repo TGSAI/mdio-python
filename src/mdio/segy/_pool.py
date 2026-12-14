@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import logging
 import multiprocessing as mp
+from concurrent.futures import FIRST_COMPLETED
+from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures import as_completed
+from concurrent.futures import wait as futures_wait
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import TypeVar
+from typing import Protocol
 
 import numcodecs.blosc
 from tqdm.auto import tqdm
@@ -29,15 +33,22 @@ WORKER_MEMORY_AVAILABLE_FRACTION = 0.9
 # Cap per-worker C-Blosc thread count when spare CPU cores are assigned to RAM-throttled workers.
 MAX_BLOSC_THREADS_PER_WORKER = 4
 
-_T = TypeVar("_T")
-_R = TypeVar("_R")
+
+class _MemorySnapshot(Protocol):
+    """Minimal subset of ``psutil.virtual_memory()`` attributes used for RAM budgeting."""
+
+    @property
+    def total(self) -> int: ...
+
+    @property
+    def available(self) -> int: ...
 
 
 def memory_bounded_worker_count(
     requested_workers: int,
     worker_bytes: int,
     *,
-    memory: Any,
+    memory: _MemorySnapshot,
     label: str,
 ) -> int:
     """Bound worker processes so their estimated resident memory fits on the host.
@@ -80,17 +91,17 @@ def configure_worker_threading(blosc_threads: int) -> None:
     numcodecs.blosc.set_nthreads(n_blosc)
 
 
-def iter_spawn_pool(  # noqa: PLR0913
+def iter_spawn_pool[T, R](  # noqa: PLR0913
     *,
     num_workers: int,
     initializer: Callable[..., None],
     initargs: tuple[Any, ...],
-    worker: Callable[[_T], _R],
-    tasks: Iterable[_T],
+    worker: Callable[[T], R],
+    tasks: Iterable[T],
     total: int,
     unit: str,
     desc: str,
-) -> Iterator[_R]:
+) -> Iterator[R]:
     """Execute ``tasks`` across spawned workers, yielding completed results and cancelling on error."""
     # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
     # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
@@ -101,10 +112,18 @@ def iter_spawn_pool(  # noqa: PLR0913
         initializer=initializer,
         initargs=initargs,
     )
+    max_in_flight = max(num_workers * 4, 64)
+    task_iter = iter(tasks)
     try:
-        futures = [executor.submit(worker, task) for task in tasks]
-        for fut in tqdm(as_completed(futures), total=total, unit=unit, desc=desc):
-            yield fut.result()
+        pending: set[Future[R]] = {executor.submit(worker, task) for task in itertools.islice(task_iter, max_in_flight)}
+        with tqdm(total=total, unit=unit, desc=desc) as pbar:
+            while pending:
+                done, pending = futures_wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    yield fut.result()
+                    pbar.update(1)
+                    with contextlib.suppress(StopIteration):
+                        pending.add(executor.submit(worker, next(task_iter)))
     except BaseException:
         executor.shutdown(wait=True, cancel_futures=True)
         raise

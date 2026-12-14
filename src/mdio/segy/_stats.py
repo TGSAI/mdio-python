@@ -77,10 +77,12 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
     max_value: float | None = None
 
     n_rows = int(rows.shape[0])
+    is_int = np.issubdtype(rows.dtype, np.integer)
     for offset in range(0, n_rows, slab):
         values = rows[offset : offset + slab]
-        # Negated `<=` preserves NaN (NaN <= atol is False, so ~False is True), matching masked_values.
-        keep = ~(np.abs(values) <= _MASKED_ZERO_ATOL)
+        # Exact zero test for integers avoids signed-min overflow in `np.abs(INT_MIN)`.
+        # For floats, negated `<=` preserves NaN (NaN <= atol is False), matching masked_values.
+        keep = values != 0 if is_int else ~(np.abs(values) <= _MASKED_ZERO_ATOL)
         slab_count = int(np.count_nonzero(keep))
         if slab_count == 0:
             continue

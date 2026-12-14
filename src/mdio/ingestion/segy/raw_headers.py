@@ -14,6 +14,7 @@ import zarr
 
 from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.chunk_grid import RegularChunkShape
+from mdio.builder.schemas.chunk_grid import resolve_chunk_shape
 from mdio.builder.schemas.compressors import Blosc
 from mdio.builder.schemas.compressors import BloscCname
 from mdio.builder.schemas.dtype import ScalarType
@@ -29,12 +30,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def build_raw_header_variables(schema: ResolvedSchema) -> list[dict[str, Any]]:
+def build_raw_header_variables(
+    schema: ResolvedSchema,
+    sizes: tuple[int, ...] | None = None,
+) -> list[dict[str, Any]]:
     """Return extra-variable specs for the experimental raw-headers feature.
 
     Args:
         schema: The resolved schema; its spatial dimensions and chunk shape size the
             ``raw_headers`` variable.
+        sizes: Optional actual dimension sizes used to resolve ``-1`` chunk placeholders.
 
     Returns:
         A single-element list describing the ``raw_headers`` variable when the feature is
@@ -50,7 +55,8 @@ def build_raw_header_variables(schema: ResolvedSchema) -> list[dict[str, Any]]:
 
     logger.warning("MDIO__IMPORT__RAW_HEADERS is planned to be deprecated in release 1.3 and removed in release 1.4.")
     spatial_dim_names = tuple(dim.name for dim in schema.dimensions if dim.is_spatial)
-    chunk_metadata = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=schema.chunk_shape[:-1]))
+    resolved_chunks = resolve_chunk_shape(schema.chunk_shape, sizes) if sizes is not None else schema.chunk_shape
+    chunk_metadata = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=resolved_chunks[:-1]))
     return [
         {
             "name": "raw_headers",

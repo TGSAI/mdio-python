@@ -21,28 +21,31 @@ import math
 import multiprocessing as mp
 import os
 import pickle
+import secrets
 import struct
-import tempfile
 import threading
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import as_completed
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
 import numcodecs.blosc
 import numpy as np
+import zarr
 from psutil import virtual_memory
 from tqdm.auto import tqdm
 from zarr import open_group as zarr_open_group
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.sync import _get_loop as zarr_get_loop
+from zarr.codecs import BloscCodec
 
 from mdio.api.io import _normalize_storage_options
 from mdio.core.config import MDIOSettings
+from mdio.core.utils_write import get_constrained_chunksize
 from mdio.exceptions import MDIOMissingVariableError
+from mdio.segy._obstore import get_obstore_loop
+from mdio.segy._obstore import obstore
+from mdio.segy._obstore import require_obstore
 from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import blosc_threads_per_worker
@@ -51,21 +54,24 @@ from mdio.segy._pool import iter_spawn_pool
 from mdio.segy._pool import memory_bounded_worker_count
 from mdio.segy._shard_writer import _EMPTY_CHUNK_SENTINEL
 from mdio.segy._shard_writer import ShardLayout
-from mdio.segy._shard_writer import require_obstore
 from mdio.segy.creation import _ensure_exportable_text_header
 from mdio.segy.creation import _prepare_export_revision
 from mdio.segy.creation import make_segy_factory
+from mdio.segy.creation import validate_local_output_path
 from mdio.segy.utilities import project_headers_array
 
+# Guard private Zarr v3 internals so an incompatible future Zarr release falls back cleanly
+# without breaking module import.
 try:
-    import obstore
+    from zarr.core.buffer import default_buffer_prototype
 
-    _OBSTORE_AVAILABLE = True
+    _ZARR_INTERNALS_AVAILABLE = True
 except ImportError:
-    obstore = None  # type: ignore[assignment]
-    _OBSTORE_AVAILABLE = False
+    _ZARR_INTERNALS_AVAILABLE = False
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from numpy.typing import NDArray
     from segy.factory import SegyFactory
     from segy.schema import SegySpec
@@ -82,6 +88,8 @@ _BASE64_F64_BYTES = 8
 # Fetch headers per live inner block instead of the full shard bounding box when live block fill
 # density falls below 50%, avoiding read amplification on sparse selection masks.
 _SPARSE_HEADER_BBOX_RATIO = 0.5
+_MASK_READ_WINDOW_BYTES = 64 * 1024**2
+_LIVE_MASK_CHUNK_BYTES = 10 * 1024**2
 
 
 def _is_nan_fill_value(value: object) -> bool:
@@ -110,10 +118,7 @@ def _has_unsupported_cf_coding(data_array: zarr_Array) -> bool:
         return True
     if "_FillValue" in attrs:
         # Floating-point arrays with NaN/_FillValue=None are a no-op under xarray CFMaskCoder.
-        if not np.issubdtype(data_array.dtype, np.floating):
-            return True
-        if not _is_nan_fill_value(attrs["_FillValue"]):
-            return True
+        return not (np.issubdtype(data_array.dtype, np.floating) and _is_nan_fill_value(attrs["_FillValue"]))
     return False
 
 
@@ -132,8 +137,7 @@ class _ShardExportTask:
 
     shard_spatial: tuple[int, ...]
     spatial_slices: tuple[slice, ...]
-    shard_live_mask: NDArray[np.bool_]
-    shard_row_start: NDArray[np.int64] | int
+    shard_row_start: NDArray[np.int64]
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +146,7 @@ class _ExportWorkerState:
 
     data_array: zarr_Array
     header_array: zarr_Array
+    live_mask: zarr_Array
     layout: ShardLayout
     segy_spec: SegySpec
     binary_header: dict[str, int]
@@ -314,6 +319,7 @@ def _export_worker_init(  # noqa: PLR0913
     input_path: str,
     storage_options: dict[str, Any] | None,
     data_variable_name: str,
+    live_mask: zarr_Array,
     segy_spec: SegySpec,
     binary_header: dict[str, int],
     output_path: str,
@@ -345,6 +351,7 @@ def _export_worker_init(  # noqa: PLR0913
     _worker_state = _ExportWorkerState(
         data_array=data_array,
         header_array=header_array,
+        live_mask=live_mask,
         layout=layout,
         segy_spec=segy_spec,
         binary_header=binary_header,
@@ -363,7 +370,7 @@ def _decode_and_write_block(  # noqa: PLR0913
     fetched: list[tuple[int, list[int], list[bytes]]],
     block_slices: tuple[slice, ...],
     shard_live_mask: NDArray[np.bool_],
-    shard_row_start: NDArray[np.int64] | int,
+    shard_row_start: NDArray[np.int64],
     block_headers: NDArray[Any],
     segy_factory: SegyFactory,
 ) -> int:
@@ -389,18 +396,10 @@ def _decode_and_write_block(  # noqa: PLR0913
 
     block_headers_live = block_headers[live_positions]
 
-    if block_live.ndim == 1:
-        c_last = block_slices[0].start
-        preceding = int(np.count_nonzero(shard_live_mask[:c_last]))
-        trace_off = int(shard_row_start) + preceding
-        raw_segy = segy_factory.create_traces(block_headers_live, samples_buf)
-        _pwrite_all(fd, raw_segy, state.base_offset + trace_off * state.trace_byte_size)
-        return n_live
-
     outer_slices = block_slices[:-1]
     c_last = block_slices[-1].start
-    preceding_in_shard = shard_live_mask[(*outer_slices, slice(0, c_last))].sum(axis=-1, dtype=np.int64)
-    row_counts = block_live.sum(axis=-1, dtype=np.int64)
+    preceding_in_shard = np.asarray(shard_live_mask[(*outer_slices, slice(0, c_last))].sum(axis=-1, dtype=np.int64))
+    row_counts = np.asarray(block_live.sum(axis=-1, dtype=np.int64))
     outer_starts = tuple(s.start for s in outer_slices)
 
     cursor = 0
@@ -409,7 +408,7 @@ def _decode_and_write_block(  # noqa: PLR0913
         if cnt == 0:
             continue
         outer_in_shard = tuple(o0 + ol for o0, ol in zip(outer_starts, outer_local, strict=True))
-        trace_off = int(shard_row_start[outer_in_shard]) + int(preceding_in_shard[outer_local])  # type: ignore[index]
+        trace_off = int(shard_row_start[outer_in_shard]) + int(preceding_in_shard[outer_local])
         raw_segy = segy_factory.create_traces(
             block_headers_live[cursor : cursor + cnt],
             samples_buf[cursor : cursor + cnt],
@@ -429,7 +428,7 @@ def _export_shard_with_state(
     """Export one spatial shard column by pipelining ``obstore`` range GETs, decode, and ``pwrite``."""
     active_factory = state.segy_factory if segy_factory is None else segy_factory
     layout = state.layout
-    loop = zarr_get_loop()
+    loop = get_obstore_loop()
     prefix = layout.key_prefix
     shard_paths = [
         f"{prefix}/{chunk_key}" if prefix else chunk_key
@@ -437,6 +436,9 @@ def _export_shard_with_state(
             layout.metadata.encode_chunk_key((*task.shard_spatial, t)) for t in range(state.n_time_shards)
         )
     ]
+
+    # Lazily slice this shard's mask from the compressed in-memory live_mask Zarr array.
+    shard_live_mask = np.asarray(state.live_mask[task.spatial_slices], dtype=bool)
 
     # 1. Fetch all time-shard trailing indices concurrently.
     indices = asyncio.run_coroutine_threadsafe(
@@ -446,7 +448,7 @@ def _export_shard_with_state(
 
     # 2. Identify live inner spatial blocks inside this shard column (C-order).
     chunk_spatial = layout.chunk_shape[:-1]
-    region_shape = task.shard_live_mask.shape
+    region_shape = shard_live_mask.shape
     grid_counts = tuple(-(-r // c) for r, c in zip(region_shape, chunk_spatial, strict=True))
     live_blocks: list[tuple[tuple[int, ...], tuple[slice, ...]]] = []
     for local_spatial in np.ndindex(grid_counts):
@@ -454,7 +456,7 @@ def _export_shard_with_state(
             slice(idx * c, min((idx + 1) * c, r))
             for idx, c, r in zip(local_spatial, chunk_spatial, region_shape, strict=True)
         )
-        if np.any(task.shard_live_mask[block_slices]):
+        if np.any(shard_live_mask[block_slices]):
             live_blocks.append((local_spatial, block_slices))
 
     if not live_blocks:
@@ -514,7 +516,7 @@ def _export_shard_with_state(
                 fd=fd,
                 fetched=fetched,
                 block_slices=block_slices,
-                shard_live_mask=task.shard_live_mask,
+                shard_live_mask=shard_live_mask,
                 shard_row_start=task.shard_row_start,
                 block_headers=block_headers,
                 segy_factory=active_factory,
@@ -536,71 +538,155 @@ def _export_shard_worker(task: _ShardExportTask) -> int:
     return _export_shard_with_state(state, task)
 
 
-def _build_shard_tasks(
-    live_mask: NDArray[np.bool_],
+def _compute_read_window(
+    spatial_shape: tuple[int, ...],
     shard_spatial_shape: tuple[int, ...],
-) -> list[_ShardExportTask]:
-    """Partition ``live_mask`` into non-empty spatial shard tasks with exact C-order trace offsets."""
-    spatial_shape = live_mask.shape
-    shard_counts = tuple(-(-s // d) for s, d in zip(spatial_shape, shard_spatial_shape, strict=True))
-    tasks: list[_ShardExportTask] = []
+    mask_chunks: tuple[int, ...] | None,
+    window_bytes: int,
+) -> tuple[int, int]:
+    """Choose the outermost C-ordered ``(read_axis, read_step)`` bounded by ``window_bytes``."""
+    split_axis = next((d for d, s in enumerate(shard_spatial_shape) if s > 1), len(spatial_shape) - 1)
+    for axis in range(split_axis + 1):
+        tail_elems = math.prod(spatial_shape[axis + 1 :])
+        unit = shard_spatial_shape[axis]
+        max_elems = window_bytes // max(1, tail_elems)
+        if max_elems < unit and axis < split_axis:
+            continue
+        step = min(spatial_shape[axis], max(1, max_elems // unit) * unit)
+        if mask_chunks is not None and step < spatial_shape[axis] and mask_chunks[axis] > 0:
+            align = math.lcm(unit, mask_chunks[axis])
+            if align <= step:
+                step = (step // align) * align
+        return axis, step
+    raise AssertionError  # pragma: no cover
 
-    if live_mask.ndim == 1:
-        for (si,) in np.ndindex(shard_counts):
-            j0 = si * shard_spatial_shape[0]
-            j1 = min(j0 + shard_spatial_shape[0], spatial_shape[0])
-            sub_mask = np.ascontiguousarray(live_mask[j0:j1])
-            if not np.any(sub_mask):
+
+def _emit_window_shard_tasks(
+    window_live: NDArray[np.bool_],
+    window_starts: tuple[int, ...],
+    shard_spatial_shape: tuple[int, ...],
+    running_total: int,
+    tasks: list[_ShardExportTask],
+) -> int:
+    """Append non-empty :class:`_ShardExportTask` entries for one C-ordered mask window."""
+    window_shape = window_live.shape
+    window_shard_starts = tuple(start // s for start, s in zip(window_starts, shard_spatial_shape, strict=True))
+
+    row_totals = np.asarray(window_live.sum(axis=-1, dtype=np.int64))
+    row_base = (running_total + np.cumsum(row_totals.ravel(), dtype=np.int64) - row_totals.ravel()).reshape(
+        row_totals.shape
+    )
+    running_total += int(row_totals.sum())
+
+    outer_shard_counts = tuple(-(-dim // s) for dim, s in zip(window_shape[:-1], shard_spatial_shape[:-1], strict=True))
+    last_shard_size = shard_spatial_shape[-1]
+    n_last_local = -(-window_shape[-1] // last_shard_size)
+    running_strip = np.zeros(row_totals.shape, dtype=np.int64)
+
+    for last_local in range(n_last_local):
+        j0 = last_local * last_shard_size
+        j1 = min(j0 + last_shard_size, window_shape[-1])
+        strip_counts = np.asarray(window_live[..., j0:j1].sum(axis=-1, dtype=np.int64))
+        strip_start = row_base + running_strip
+        last_global_slice = slice(window_starts[-1] + j0, window_starts[-1] + j1)
+        last_global_shard = window_shard_starts[-1] + last_local
+
+        for outer_local in np.ndindex(outer_shard_counts):
+            outer_local_slices = tuple(
+                slice(idx * s, min((idx + 1) * s, dim))
+                for idx, s, dim in zip(outer_local, shard_spatial_shape[:-1], window_shape[:-1], strict=True)
+            )
+            if not np.any(strip_counts[outer_local_slices]):
                 continue
-            start_trace = int(np.count_nonzero(live_mask[:j0]))
             tasks.append(
                 _ShardExportTask(
-                    shard_spatial=(si,),
-                    spatial_slices=(slice(j0, j1),),
-                    shard_live_mask=sub_mask,
-                    shard_row_start=start_trace,
+                    shard_spatial=(
+                        *(base + rel for base, rel in zip(window_shard_starts[:-1], outer_local, strict=True)),
+                        last_global_shard,
+                    ),
+                    spatial_slices=(
+                        *(
+                            slice(w0 + loc.start, w0 + loc.stop)
+                            for w0, loc in zip(window_starts[:-1], outer_local_slices, strict=True)
+                        ),
+                        last_global_slice,
+                    ),
+                    shard_row_start=np.array(strip_start[outer_local_slices], dtype=np.int64, order="C", copy=True),
                 )
             )
-        return tasks
 
-    row_totals = live_mask.sum(axis=-1, dtype=np.int64)
-    row_base = (np.cumsum(row_totals.ravel(), dtype=np.int64) - row_totals.ravel()).reshape(row_totals.shape)
+        running_strip += strip_counts
 
-    # Pre-compute per-outer-row live counts per last-axis shard strip (tiny: outer_shape x n_last_shards).
-    last_d = shard_spatial_shape[-1]
-    n_last_shards = shard_counts[-1]
-    strip_prefix = np.zeros((*row_totals.shape, n_last_shards), dtype=np.int64)
-    running = np.zeros(row_totals.shape, dtype=np.int64)
-    for last_idx in range(n_last_shards):
-        strip_prefix[..., last_idx] = running
-        j0 = last_idx * last_d
-        j1 = min(j0 + last_d, spatial_shape[-1])
-        running += live_mask[..., j0:j1].sum(axis=-1, dtype=np.int64)
+    return running_total
 
-    for shard_spatial in np.ndindex(shard_counts):
-        spatial_slices = tuple(
-            slice(idx * d, min((idx + 1) * d, s))
-            for idx, d, s in zip(shard_spatial, shard_spatial_shape, spatial_shape, strict=True)
-        )
-        sub_mask = np.ascontiguousarray(live_mask[spatial_slices])
-        if not np.any(sub_mask):
-            continue
-        outer_slices = spatial_slices[:-1]
-        last_idx = shard_spatial[-1]
-        shard_row_start = np.ascontiguousarray(
-            row_base[outer_slices] + strip_prefix[(*outer_slices, last_idx)],
-            dtype=np.int64,
-        )
-        tasks.append(
-            _ShardExportTask(
-                shard_spatial=shard_spatial,
-                spatial_slices=spatial_slices,
-                shard_live_mask=sub_mask,
-                shard_row_start=shard_row_start,
+
+def _plan_live_mask_and_tasks(
+    trace_mask_array: zarr_Array | NDArray[np.bool_],
+    selection_mask: NDArray[np.bool_] | zarr_Array | None,
+    shard_spatial_shape: tuple[int, ...],
+    *,
+    window_bytes: int = _MASK_READ_WINDOW_BYTES,
+) -> tuple[zarr_Array, list[_ShardExportTask], int]:
+    """Stream ``trace_mask`` in bounded N-D windows into compressed Zarr and C-order shard tasks."""
+    spatial_shape = tuple(int(s) for s in trace_mask_array.shape)
+    if selection_mask is not None and spatial_shape != tuple(int(s) for s in selection_mask.shape):
+        msg = "Selection mask and trace mask shapes do not match."
+        raise ValueError(msg)
+
+    live_mask_zarr = zarr.create_array(
+        shape=spatial_shape,
+        chunks=get_constrained_chunksize(shape=spatial_shape, dtype=np.bool_, max_bytes=_LIVE_MASK_CHUNK_BYTES),
+        store=None,
+        dtype=bool,
+        fill_value=False,
+        compressors=BloscCodec(cname="zstd"),
+        zarr_format=3,
+    )
+
+    mask_chunks_raw = getattr(trace_mask_array, "chunks", None)
+    mask_chunks = tuple(int(c) for c in mask_chunks_raw) if mask_chunks_raw is not None else None
+    ndim = len(spatial_shape)
+    read_axis, read_step = _compute_read_window(spatial_shape, shard_spatial_shape, mask_chunks, window_bytes)
+    axis_len = spatial_shape[read_axis]
+
+    running_total = 0
+    tasks: list[_ShardExportTask] = []
+    for prefix_idx in np.ndindex(spatial_shape[:read_axis]):
+        prefix_slices = tuple(slice(i, i + 1) for i in prefix_idx)
+        for b0 in range(0, axis_len, read_step):
+            b1 = min(b0 + read_step, axis_len)
+            window_slices = (
+                *prefix_slices,
+                slice(b0, b1),
+                *(slice(0, spatial_shape[d]) for d in range(read_axis + 1, ndim)),
             )
-        )
+            window_live = np.asarray(trace_mask_array[window_slices], dtype=bool)
+            if selection_mask is not None:
+                window_live = window_live & np.asarray(selection_mask[window_slices], dtype=bool)
+            if not np.any(window_live):
+                continue
 
-    return tasks
+            live_mask_zarr[window_slices] = window_live
+            window_starts = (*prefix_idx, b0, *((0,) * (ndim - read_axis - 1)))
+            running_total = _emit_window_shard_tasks(
+                window_live,
+                window_starts,
+                shard_spatial_shape,
+                running_total,
+                tasks,
+            )
+
+    return live_mask_zarr, tasks, running_total
+
+
+def _build_shard_tasks(
+    live_mask: NDArray[np.bool_] | zarr_Array,
+    shard_spatial_shape: tuple[int, ...],
+    *,
+    window_bytes: int = _MASK_READ_WINDOW_BYTES,
+) -> list[_ShardExportTask]:
+    """Partition ``live_mask`` into non-empty spatial shard tasks with exact C-order trace offsets."""
+    return _plan_live_mask_and_tasks(live_mask, None, shard_spatial_shape, window_bytes=window_bytes)[1]
 
 
 def _can_spawn_workers(plan: _ExportPlan, initargs: tuple[Any, ...]) -> bool:
@@ -746,10 +832,12 @@ def _resolve_sharded_store(
         )
         return None
 
-    layout = ShardLayout.try_from_array(data_array, read_only=True)
-    if layout is None:
+    if not _ZARR_INTERNALS_AVAILABLE:
+        logger.warning("Zarr v3 shard-reading internals unavailable; falling back to standard fsspec/Dask export.")
         return None
-    return default_variable_name, data_array, layout
+
+    layout = ShardLayout.try_from_array(data_array, read_only=True)
+    return None if layout is None else (default_variable_name, data_array, layout)
 
 
 @dataclass(frozen=True, slots=True)
@@ -761,6 +849,7 @@ class _StagedExportContext:
     default_variable_name: str
     data_array: zarr_Array
     header_array: zarr_Array
+    live_mask: zarr_Array
     layout: ShardLayout
     segy_spec: SegySpec
     binary_header: dict[str, int]
@@ -771,11 +860,10 @@ class _StagedExportContext:
     total_live_traces: int
 
 
-def _apply_umask_permissions(path: Path) -> None:
-    """Match standard file-creation permissions (``0o666 & ~umask``) on a staged temp file."""
-    current_umask = os.umask(0o077)
-    os.umask(current_umask)
-    path.chmod(0o666 & ~current_umask)
+def _open_staged_file(output_file: Path) -> tuple[Path, int]:
+    """Atomically create a sibling staging file honoring the process umask without ``os.umask``."""
+    candidate = output_file.parent / f".{output_file.name}.{secrets.token_hex(8)}.tmp"
+    return candidate, os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
 
 
 def _stage_and_run_export(ctx: _StagedExportContext, tasks: list[_ShardExportTask]) -> None:
@@ -795,28 +883,24 @@ def _stage_and_run_export(ctx: _StagedExportContext, tasks: list[_ShardExportTas
         trace_byte_size=trace_byte_size,
     )
 
-    tmp_output: str | None = None
+    tmp_output: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=ctx.output_file.parent,
-            prefix=f".{ctx.output_file.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fp:
-            tmp_output = fp.name
+        staged_path, staged_fd = _open_staged_file(ctx.output_file)
+        tmp_output = staged_path
+        with os.fdopen(staged_fd, "wb") as fp:
             fp.write(ctx.text_header_bytes)
             fp.write(ctx.binary_header_bytes)
             fp.truncate(total_output_bytes)
-        _apply_umask_permissions(Path(tmp_output))
 
+        tmp_output_str = os.fspath(tmp_output)
         initargs = (
             ctx.input_path,
             ctx.storage_options,
             ctx.default_variable_name,
+            ctx.live_mask,
             ctx.segy_spec,
             ctx.binary_header,
-            tmp_output,
+            tmp_output_str,
             base_offset,
             trace_byte_size,
             plan.blosc_threads,
@@ -824,11 +908,12 @@ def _stage_and_run_export(ctx: _StagedExportContext, tasks: list[_ShardExportTas
         in_process_state = _ExportWorkerState(
             data_array=ctx.data_array,
             header_array=ctx.header_array,
+            live_mask=ctx.live_mask,
             layout=ctx.layout,
             segy_spec=ctx.segy_spec,
             binary_header=ctx.binary_header,
             segy_factory=ctx.factory,
-            output_path=tmp_output,
+            output_path=tmp_output_str,
             base_offset=base_offset,
             trace_byte_size=trace_byte_size,
             n_samples=n_samples,
@@ -839,10 +924,10 @@ def _stage_and_run_export(ctx: _StagedExportContext, tasks: list[_ShardExportTas
         if traces_written != ctx.total_live_traces:
             msg = f"Sharded export wrote {traces_written} traces, expected {ctx.total_live_traces}."
             raise RuntimeError(msg)
-        Path(tmp_output).replace(ctx.output_file)
+        tmp_output.replace(ctx.output_file)
     except BaseException:
         if tmp_output is not None:
-            Path(tmp_output).unlink(missing_ok=True)
+            tmp_output.unlink(missing_ok=True)
         raise
 
 
@@ -875,7 +960,8 @@ def try_export_sharded_to_segy(
             "Direct 'obstore' SEG-Y export requires POSIX os.pwrite; falling back to standard fsspec/Dask export."
         )
         return False
-    if output_path.protocol not in ("", "file", "local"):
+    output_file = validate_local_output_path(output_path)
+    if output_file is None:
         logger.warning(
             "Direct 'obstore' SEG-Y export currently targets local output paths (got protocol %r); "
             "falling back to standard fsspec/Dask export.",
@@ -908,17 +994,11 @@ def try_export_sharded_to_segy(
     header_array = zarr_group["headers"]
     project_headers_array(np.empty((0,), dtype=header_array.dtype), segy_spec)
 
-    trace_mask = np.asarray(zarr_group["trace_mask"][:], dtype=bool)
-    if selection_mask is not None:
-        sel = np.asarray(selection_mask, dtype=bool)
-        if trace_mask.shape != sel.shape:
-            msg = "Selection mask and trace mask shapes do not match."
-            raise ValueError(msg)
-        live_mask = trace_mask & sel
-    else:
-        live_mask = trace_mask
-
-    total_live_traces = int(np.count_nonzero(live_mask))
+    live_mask_zarr, tasks, total_live_traces = _plan_live_mask_and_tasks(
+        zarr_group["trace_mask"],
+        selection_mask,
+        layout.shard_shape[:-1],
+    )
     if total_live_traces == 0:
         msg = "No traces will be written out. Live mask is empty."
         raise ValueError(msg)
@@ -928,22 +1008,21 @@ def try_export_sharded_to_segy(
     binary_header = _prepare_export_revision(segy_spec, dict(file_header.attrs["binaryHeader"]))
     factory = make_segy_factory(spec=segy_spec, binary_header=binary_header)
 
-    local_output = output_path.path if output_path.protocol in ("file", "local") else os.fspath(output_path)
     ctx = _StagedExportContext(
         input_path=input_path.as_posix(),
         storage_options=storage_options,
         default_variable_name=default_variable_name,
         data_array=data_array,
         header_array=header_array,
+        live_mask=live_mask_zarr,
         layout=layout,
         segy_spec=segy_spec,
         binary_header=binary_header,
         factory=factory,
         text_header_bytes=factory.create_textual_header(text_header),
         binary_header_bytes=factory.create_binary_header(binary_header),
-        output_file=Path(local_output),
+        output_file=output_file,
         total_live_traces=total_live_traces,
     )
-    tasks = _build_shard_tasks(live_mask, layout.shard_shape[:-1])
     _stage_and_run_export(ctx, tasks)
     return True

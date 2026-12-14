@@ -7,6 +7,7 @@ expected full or partial files.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -687,10 +688,8 @@ class TestExportSegySpecHeaderProjection:
             )
 
 
-def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
-    """Sharded SEG-Y ingestion matches traditional amplitudes, headers, mask, and same-chunk stats."""
-    spec = get_segy_standard(1.0)
-    segy_path = tmp_path / "masked_3d.sgy"
+def _write_shuffled_masked_3d_segy(segy_path: Path, spec: SegySpec) -> NDArray[np.intp]:
+    """Write a 26x25 masked 3D SEG-Y in shuffled trace order and return the permutation."""
     factory = SegyFactory(spec=spec, sample_interval=2000, samples_per_trace=30)
 
     # 26x25 grid with chunk (12, 12, 16) and shard (24, 24, 32) exercises:
@@ -699,18 +698,18 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
     # - a dead-trace hole and an all-dead shard corner.
     inlines = np.arange(101, 127, dtype=np.int32)
     crosslines = np.arange(201, 226, dtype=np.int32)
-    records = []
-    for il in inlines:
-        for xl in crosslines:
-            if (il in (103, 104) and xl in (203, 204)) or (il >= 125 and xl >= 225):
-                continue
-            records.append((il, xl))
+    records = [
+        (il, xl)
+        for il in inlines
+        for xl in crosslines
+        if not ((il in (103, 104) and xl in (203, 204)) or (il >= 125 and xl >= 225))
+    ]
 
     rng = np.random.default_rng(12345)
     grid_samples = rng.standard_normal((len(records), 30)).astype(np.float32)
     grid_samples[::17, ::7] = 0.0
-    # Write traces in shuffled file order so sharded (file-order fetch) and traditional (grid-order
-    # fetch) traverse traces in genuinely different orders while still producing bit-exact statsV1.
+    # Write traces in shuffled file order to exercise non-contiguous trace runs, scatter
+    # permutation, and bit-exact statsV1 across differing shard-vs-chunk completion orders.
     perm = rng.permutation(len(records))
     headers = factory.create_trace_header_template(len(records))
     samples = np.empty((len(records), 30), dtype=np.float32)
@@ -725,6 +724,20 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
         fp.write(factory.create_textual_header())
         fp.write(factory.create_binary_header())
         fp.write(factory.create_traces(headers, samples))
+
+    return perm
+
+
+def test_sharded_segy_ingestion_matches_traditional(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Sharded SEG-Y ingestion matches traditional amplitudes, headers, mask, and same-chunk stats."""
+    pytest.importorskip("obstore")
+
+    spec = get_segy_standard(1.0)
+    segy_path = tmp_path / "masked_3d.sgy"
+    perm = _write_shuffled_masked_3d_segy(segy_path, spec)
 
     trad_mdio = tmp_path / "trad.mdio"
     sharded_mdio = tmp_path / "sharded.mdio"
@@ -742,14 +755,17 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
     sharded_template = TemplateRegistry().get("PostStack3DTime")
     sharded_template.full_chunk_shape = (12, 12, 16)
     sharded_template.full_shard_shape = (24, 24, 32)
-    segy_to_mdio(
-        segy_spec=spec,
-        input_path=segy_path,
-        output_path=sharded_mdio,
-        mdio_template=sharded_template,
-        overwrite=True,
-        client="obstore",
-    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mdio.segy"):
+        segy_to_mdio(
+            segy_spec=spec,
+            input_path=segy_path,
+            output_path=sharded_mdio,
+            mdio_template=sharded_template,
+            overwrite=True,
+            client="obstore",
+        )
+    assert "falling back to standard" not in caplog.text
 
     ds_trad = open_mdio(trad_mdio)
     ds_sharded = open_mdio(sharded_mdio)
@@ -768,7 +784,11 @@ def test_sharded_segy_ingestion_matches_traditional(tmp_path: Path) -> None:
     export_clients: tuple[tuple[str, Literal["obstore"] | None], ...] = (("fsspec", None), ("obstore", "obstore"))
     for tag, client in export_clients:
         exported = tmp_path / f"roundtrip_{tag}.sgy"
-        mdio_to_segy(segy_spec=spec, input_path=sharded_mdio, output_path=exported, client=client)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="mdio.segy"):
+            mdio_to_segy(segy_spec=spec, input_path=sharded_mdio, output_path=exported, client=client)
+        if client == "obstore" and hasattr(os, "pwrite"):
+            assert "falling back to standard" not in caplog.text
         orig_sgy = SegyFileWrapper(segy_path, spec=spec)
         exp_sgy = SegyFileWrapper(exported, spec=spec)
         assert exp_sgy.num_traces == orig_sgy.num_traces

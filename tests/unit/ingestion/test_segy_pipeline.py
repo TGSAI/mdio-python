@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import zarr
 
 from mdio.builder.template_registry import TemplateRegistry
 from mdio.converters.segy import segy_to_mdio
@@ -133,3 +134,53 @@ class TestBuildRawHeaderVariables:
             ]
         )
         assert build_raw_header_variables(schema) == []
+
+    def test_resolves_minus_one_spatial_chunk_when_sizes_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Spatial ``-1`` chunk extents resolve cleanly against ``sizes`` when raw headers are enabled."""
+        monkeypatch.setenv("MDIO__IMPORT__RAW_HEADERS", "true")
+        schema = ResolvedSchema(
+            name="Toy",
+            dimensions=[
+                DimensionSpec(name="inline", is_spatial=True),
+                DimensionSpec(name="crossline", is_spatial=True),
+                DimensionSpec(name="time", is_spatial=False),
+            ],
+            coordinates=[],
+            chunk_shape=(1, -1, 16),
+        )
+        with zarr.config.set({"default_zarr_format": 3}):
+            extra = build_raw_header_variables(schema, sizes=(10, 25, 32))
+        assert len(extra) == 1
+        assert extra[0]["metadata"].chunk_grid.configuration.chunk_shape == (1, 25)
+
+
+class TestIngestSchemaValidation:
+    """Fail-fast validation before scanning SEG-Y headers."""
+
+    def test_rejects_zarr_v2_with_sharding_before_io(self) -> None:
+        """Sharding under Zarr v2 raises immediately without touching the SEG-Y file."""
+        schema = _schema(
+            [
+                DimensionSpec(name="inline", is_spatial=True),
+                DimensionSpec(name="crossline", is_spatial=True),
+                DimensionSpec(name="time", is_spatial=False),
+            ]
+        ).model_copy(update={"shard_shape": (4, 4, 4)})
+        with zarr.config.set({"default_zarr_format": 2}), pytest.raises(ValueError, match="Zarr v3 sharding"):
+            pipeline._validate_ingest_schema(schema, client=None)
+
+    def test_warns_and_downgrades_obstore_on_unsharded_schema(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Requesting ``client='obstore'`` on an unsharded schema warns early and downgrades."""
+        schema = _schema(
+            [
+                DimensionSpec(name="inline", is_spatial=True),
+                DimensionSpec(name="time", is_spatial=False),
+            ]
+        )
+        with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):
+            effective = pipeline._validate_ingest_schema(schema, client="obstore")
+        assert effective is None
+        assert any("working on this implementation" in rec.message for rec in caplog.records)

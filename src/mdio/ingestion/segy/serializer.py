@@ -110,9 +110,8 @@ def serialize_to_mdio(  # noqa: PLR0913
     meta_ds = xr_dataset[drop_vars_delayed + ["trace_mask"]]
     to_mdio(meta_ds, output_path=output_path, mode="r+", compute=True)
 
-    # Drop written coordinate/mask arrays and release host RAM before spawning blocked-I/O workers.
-    xr_dataset = xr_dataset.drop_vars([*drop_vars_delayed, "trace_mask"], errors="ignore")
-    del meta_ds
+    # Drop staged dataset and intermediates to release host RAM before spawning blocked-I/O workers.
+    del meta_ds, xr_dataset
     grid.live_mask = None
     gc.collect()
 
@@ -121,7 +120,6 @@ def serialize_to_mdio(  # noqa: PLR0913
         segy_file_kwargs=segy_file_kwargs,
         output_path=output_path,
         grid_map=grid.map,
-        dataset=xr_dataset,
         data_variable_name=schema.default_variable_name,
         client=client,
     )

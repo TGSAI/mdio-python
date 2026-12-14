@@ -163,6 +163,35 @@ class TestFetchTraces:
         with pytest.raises(IndexError, match="out of bounds"):
             fetch_traces(segy_file, np.array([0, 8], dtype=np.int64))
 
+    def test_batches_non_contiguous_runs_by_byte_budget(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Small non-contiguous runs within the byte budget coalesce into one ``cat_ranges`` call."""
+        segy_file, _ = _write_segy(
+            tmp_path / "scattered.sgy",
+            endianness=Endianness.BIG,
+            data_format=SegyScalarType.FLOAT32,
+            num_traces=24,
+        )
+        # 12 non-contiguous single-trace runs (>8 requests) fit well within FETCH_BATCH_BYTES.
+        indices = np.arange(0, 24, 2, dtype=np.int64)
+        orig_cat_ranges = segy_file.fs.cat_ranges
+        batch_sizes: list[int] = []
+
+        def _recording_cat_ranges(
+            paths: list[str], starts: list[int], ends: list[int], **kwargs: object
+        ) -> list[bytes]:
+            batch_sizes.append(len(starts))
+            blobs: list[bytes] = orig_cat_ranges(paths, starts, ends, **kwargs)
+            return blobs
+
+        monkeypatch.setattr(segy_file.fs, "cat_ranges", _recording_cat_ranges)
+        order, traces, _ = fetch_traces(segy_file, indices)
+        assert batch_sizes == [len(indices)]
+        assert_array_equal(traces["data"], segy_file.trace[indices[order].tolist()].sample)
+
 
 class TestFetchTraceHeaders:
     """``fetch_trace_headers`` handles empty ranges, bounds errors, short reads, and overrides."""
@@ -261,3 +290,15 @@ class TestSummarizeAndMergeStats:
         """All-zero arrays return None."""
         samples = np.zeros((10, 8), dtype=np.float32)
         assert summarize_samples(samples) is None
+
+    @pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32])
+    def test_signed_integer_min_is_not_masked_as_zero(self, dtype: type[np.signedinteger]) -> None:
+        """Signed integer minimums (where ``np.abs`` overflows) are retained rather than masked."""
+        min_val = int(np.iinfo(dtype).min)
+        samples = np.array([[min_val, 0, 10]], dtype=dtype)
+        summary = summarize_samples(samples)
+        assert summary is not None
+        assert summary.count == 2
+        assert summary.min == float(min_val)
+        assert summary.max == 10.0
+        assert summary.sum == float(min_val + 10)

@@ -91,7 +91,7 @@ def _write_synthetic_3d_segy(  # noqa: PLR0913
         headers["cdp_x"][idx] = il * 100
         headers["cdp_y"][idx] = xl * 50
     samples = rng.standard_normal((n_traces, n_samples)).astype(np.float32)
-    # Leave a subset of traces strictly all-zero to exercise elided empty inner chunks.
+    # Include all-zero traces to verify exact preservation of zero-amplitude traces.
     if n_traces >= 12:
         samples[:4] = 0.0
 
@@ -103,6 +103,38 @@ def _write_synthetic_3d_segy(  # noqa: PLR0913
         fp.write(bin_hdr)
         fp.write(trace_bytes)
     return path
+
+
+def _ingest_small_3d_sharded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tag: str,
+) -> tuple[SegySpec, Path]:
+    monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
+    spec = _make_spec(
+        [
+            HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+            HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+        ]
+    )
+    src_sgy = _write_synthetic_3d_segy(
+        tmp_path / f"{tag}.sgy",
+        spec,
+        inlines=[1, 2, 3, 4],
+        crosslines=[10, 11, 12, 13],
+        n_samples=8,
+    )
+    mdio_dir = tmp_path / f"{tag}.mdio"
+    segy_to_mdio(
+        segy_spec=spec,
+        mdio_template=_make_template("PostStack3DTime", (2, 2, 4), (4, 4, 8)),
+        input_path=src_sgy,
+        output_path=mdio_dir,
+        overwrite=True,
+        client="obstore",
+    )
+    return spec, mdio_dir
 
 
 def _export_both_and_assert_identical(
@@ -336,6 +368,148 @@ class TestShardedExportParity:
 
         fast_full, _ = _export_both_and_assert_identical(spec, mdio_dir, tmp_path, tag="ibm32")
         assert _sha256(fast_full) == _sha256(src_sgy)
+
+    def test_elided_inner_chunk_and_absent_time_shard_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Elided all-fill inner chunks and absent time shards match Dask byte-for-byte."""
+        monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
+        monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "2")
+
+        spec = _make_spec(
+            [
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+            ]
+        )
+        # Shape (8, 8, 16) with chunks=(4, 4, 4), shards=(8, 8, 8) -> 2 time shards: [0:8] and [8:16].
+        factory = SegyFactory(spec=spec, sample_interval=2000, samples_per_trace=16)
+        coords = [(il, xl) for il in range(1, 9) for xl in range(10, 18)]
+        headers = factory.create_trace_header_template(len(coords))
+        headers["coordinate_scalar"] = -100
+        for idx, (il, xl) in enumerate(coords):
+            headers["inline"][idx] = il
+            headers["crossline"][idx] = xl
+        samples = np.random.default_rng(31).standard_normal((len(coords), 16)).astype(np.float32)
+        # 1) Make inner chunk (0:4, 0:4, 4:8) strictly fill_value (NaN) -> elided inside time shard 0.
+        # 2) Make entire time shard 1 (:, :, 8:16) strictly fill_value (NaN) -> shard file omitted on disk.
+        samples_grid = samples.reshape(8, 8, 16)
+        samples_grid[:4, :4, 4:8] = np.nan
+        samples_grid[:, :, 8:16] = np.nan
+
+        src_sgy = tmp_path / "src_elided.sgy"
+        with src_sgy.open("wb") as fp:
+            fp.write(factory.create_textual_header())
+            fp.write(factory.create_binary_header())
+            fp.write(factory.create_traces(headers, samples_grid.reshape(-1, 16)))
+
+        mdio_dir = tmp_path / "vol_elided.mdio"
+        segy_to_mdio(
+            segy_spec=spec,
+            mdio_template=_make_template("PostStack3DTime", (4, 4, 4), (8, 8, 8)),
+            input_path=src_sgy,
+            output_path=mdio_dir,
+            overwrite=True,
+            client="obstore",
+        )
+
+        # Confirm time shard 0 exists on disk and time shard 1 was truly elided (triggers NotFoundError).
+        grp = zarr.open_group(mdio_dir, mode="r")
+        var_name = grp.attrs["attributes"]["defaultVariableName"]
+        data_root = mdio_dir / var_name / "c"
+        assert (data_root / "0" / "0" / "0").exists()
+        assert not (data_root / "0" / "0" / "1").exists()
+
+        _export_both_and_assert_identical(spec, mdio_dir, tmp_path, tag="elided")
+
+    def test_5d_coca_gather_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """5D canonical CoCA gather export (with leading unit shard) matches Dask byte-for-byte."""
+        monkeypatch.setenv("MDIO__IMPORT__SAVE_SEGY_FILE_HEADER", "true")
+        monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "2")
+
+        spec = _make_spec(
+            [
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+                HeaderField(name="offset", byte=37, format=ScalarType.INT32),
+                HeaderField(name="azimuth", byte=233, format=ScalarType.FLOAT32),
+            ]
+        )
+        factory = SegyFactory(spec=spec, sample_interval=2000, samples_per_trace=8)
+        coords = [
+            (il, xl, off, az)
+            for il in (1, 2, 3)
+            for xl in (10, 11, 12)
+            for off in (100, 200, 300)
+            for az in (0.0, 45.0, 90.0)
+            if not (il == 2 and off == 200)
+        ]
+        headers = factory.create_trace_header_template(len(coords))
+        headers["coordinate_scalar"] = -100
+        for idx, (il, xl, off, az) in enumerate(coords):
+            headers["inline"][idx] = il
+            headers["crossline"][idx] = xl
+            headers["offset"][idx] = off
+            headers["azimuth"][idx] = az
+            headers["cdp_x"][idx] = il * 100
+            headers["cdp_y"][idx] = xl * 50
+        samples = np.random.default_rng(41).standard_normal((len(coords), 8)).astype(np.float32)
+
+        src_sgy = tmp_path / "src_5d.sgy"
+        with src_sgy.open("wb") as fp:
+            fp.write(factory.create_textual_header())
+            fp.write(factory.create_binary_header())
+            fp.write(factory.create_traces(headers, samples))
+
+        mdio_dir = tmp_path / "vol_5d.mdio"
+        segy_to_mdio(
+            segy_spec=spec,
+            mdio_template=_make_template("CocaGathers3DTime", (1, 2, 2, 2, 4), (1, 2, 2, 2, 8)),
+            input_path=src_sgy,
+            output_path=mdio_dir,
+            overwrite=True,
+            client="obstore",
+        )
+
+        fast_full, _ = _export_both_and_assert_identical(spec, mdio_dir, tmp_path, tag="full_5d")
+        assert _sha256(fast_full) == _sha256(src_sgy)
+
+        mask = np.zeros((3, 3, 3, 3), dtype=bool)
+        mask[0:3, 1:3, 0:2, 1:3] = True
+        _export_both_and_assert_identical(spec, mdio_dir, tmp_path, tag="masked_5d", selection_mask=mask)
+
+    def test_reordered_and_subset_header_projection_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Reordered and subset SegySpecs project headers identically to Dask under client='obstore'."""
+        monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "2")
+        _, mdio_dir = _ingest_small_3d_sharded(tmp_path, monkeypatch, tag="proj")
+
+        reordered_spec = _make_spec(
+            [
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+            ]
+        )
+        _export_both_and_assert_identical(reordered_spec, mdio_dir, tmp_path, tag="reordered_hdr")
+
+        subset_spec = get_segy_standard(1).customize(
+            trace_header_fields=[
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="cdp_x", byte=181, format=ScalarType.INT32),
+            ]
+        )
+        subset_spec.segy_standard = 1
+        subset_spec.trace.data.format = ScalarType.FLOAT32
+        _export_both_and_assert_identical(subset_spec, mdio_dir, tmp_path, tag="subset_hdr")
 
 
 class TestShardedExportContracts:
@@ -668,3 +842,130 @@ class TestShardedExportContracts:
 
         assert fast_out.read_bytes() == dask_out.read_bytes()
         assert (fast_out.stat().st_mode & 0o777) == expected_mode
+
+    @pytest.mark.parametrize(
+        ("shape", "shard_shape", "window_bytes"),
+        [
+            # 1D spatial (2D PostStack) - forced multi-window
+            ((19,), (4,), 8),
+            # 2D spatial (3D PostStack) - forced multi-window
+            ((9, 11), (3, 4), 33),
+            # 3D spatial (4D Gather) - forced multi-window
+            ((4, 5, 7), (2, 2, 3), 70),
+            # 4D spatial (5D COCA / Shot-Receiver-Line with leading unit shard)
+            ((3, 4, 3, 5), (1, 2, 2, 3), 60),
+            # 5D spatial (6D OBN: leading 4 unit shards)
+            ((2, 3, 2, 2, 6), (1, 1, 1, 1, 4), 24),
+            # 5D spatial (6D Streamer Field: leading 2 unit shards, non-unit middle/trailing shards)
+            ((2, 2, 5, 3, 6), (1, 1, 2, 2, 4), 72),
+        ],
+    )
+    def test_nd_windowed_task_planning_matches_reference_across_ranks(
+        self,
+        shape: tuple[int, ...],
+        shard_shape: tuple[int, ...],
+        window_bytes: int,
+    ) -> None:
+        """Unified N-D windowed offset planning matches exact C-order trace ranks from 1D to 5D."""
+        rng = np.random.default_rng(100 + len(shape) + window_bytes)
+        mask = rng.random(shape) > 0.45
+        if not np.any(mask):
+            mask[(0,) * len(shape)] = True
+
+        # Ground-truth global C-order trace rank for every live cell.
+        flat_ranks = np.cumsum(mask.ravel(), dtype=np.int64) - 1
+        rank_grid = flat_ranks.reshape(shape)
+
+        # Verify both full-window and forced small multi-window sweeps produce identical exact ranks.
+        for wb in (64 * 1024**2, window_bytes):
+            tasks = _build_shard_tasks(mask, shard_shape, window_bytes=wb)
+            visited = np.zeros(shape, dtype=bool)
+            for task in tasks:
+                sub_mask = mask[task.spatial_slices]
+                assert np.any(sub_mask)
+                assert not np.any(visited[task.spatial_slices])
+                visited[task.spatial_slices] = True
+                assert task.shard_row_start.shape == sub_mask.shape[:-1]
+
+                # Check every live trace inside this shard resolves to its exact global C-order rank.
+                for outer_idx in np.ndindex(sub_mask.shape[:-1]):
+                    row = sub_mask[outer_idx]
+                    live_last = np.flatnonzero(row)
+                    base = int(task.shard_row_start[outer_idx])
+                    for offset_in_row, last_local in enumerate(live_last):
+                        global_coord = tuple(
+                            s.start + idx
+                            for s, idx in zip(task.spatial_slices, (*outer_idx, int(last_local)), strict=True)
+                        )
+                        assert base + offset_in_row == int(rank_grid[global_coord])
+
+            # Every live cell across the entire N-D grid was covered by some shard task.
+            assert np.all(visited[mask])
+
+    def test_output_path_validation_aligned_across_backends(self, tmp_path: Path) -> None:
+        """Directory targets and missing parents fail fast identically for fsspec and obstore."""
+        spec = _make_spec(
+            [
+                HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+                HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+            ]
+        )
+        unused_mdio = tmp_path / "unused.mdio"
+        existing_dir = tmp_path / "existing_dir"
+        existing_dir.mkdir()
+        missing_parent_out = tmp_path / "no_such_dir" / "out.sgy"
+
+        for client in (None, "obstore"):
+            with pytest.raises(IsADirectoryError):
+                mdio_to_segy(segy_spec=spec, input_path=unused_mdio, output_path=existing_dir, client=client)  # type: ignore[arg-type]
+            with pytest.raises(FileNotFoundError):
+                mdio_to_segy(segy_spec=spec, input_path=unused_mdio, output_path=missing_parent_out, client=client)  # type: ignore[arg-type]
+
+        with (
+            patch.object(_shard_exporter, "zarr_open_group") as mock_open,
+            pytest.raises(IsADirectoryError),
+        ):
+            try_export_sharded_to_segy(segy_spec=spec, input_path=UPath(unused_mdio), output_path=UPath(existing_dir))
+        mock_open.assert_not_called()
+
+    def test_fallback_gates_cf_coding_pwrite_protocol_and_zarr_internals(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """CF coding, missing os.pwrite, non-local output, and missing Zarr internals fall back."""
+        spec, mdio_dir = _ingest_small_3d_sharded(tmp_path, monkeypatch, tag="gates")
+
+        with (
+            patch.object(_shard_exporter, "os", SimpleNamespace()),
+            caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"),
+        ):
+            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / "no_pwrite.sgy"))
+        assert "os.pwrite" in caplog.text
+
+        caplog.clear()
+        fake_remote = SimpleNamespace(protocol="s3", path="/bucket/out.sgy")
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
+            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), fake_remote)  # type: ignore[arg-type]
+        assert "local output paths" in caplog.text
+
+        caplog.clear()
+        with (
+            patch.object(_shard_exporter, "_ZARR_INTERNALS_AVAILABLE", False),
+            caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"),
+        ):
+            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / "no_zarr_internals.sgy"))
+        assert "internals unavailable" in caplog.text
+
+        grp = zarr.open_group(mdio_dir, mode="r+")
+        var_name = grp.attrs["attributes"]["defaultVariableName"]
+        for attr_key, attr_val in (("scale_factor", 2.0), ("add_offset", 1.0), ("_FillValue", -999.0)):
+            grp[var_name].attrs[attr_key] = attr_val
+            try:
+                caplog.clear()
+                with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
+                    assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), UPath(tmp_path / f"cf_{attr_key}.sgy"))
+                assert "CF mask/scale coding" in caplog.text
+            finally:
+                del grp[var_name].attrs[attr_key]

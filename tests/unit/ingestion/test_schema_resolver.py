@@ -191,3 +191,5 @@ class TestMissingCalculatedDimensions:
             ResolvedSchema(name="Bad", dimensions=dims, coordinates=[], chunk_shape=(0, 4))
         with pytest.raises(ValueError, match="positive integer multiple"):
             ResolvedSchema(name="Bad", dimensions=dims, coordinates=[], chunk_shape=(4, 4), shard_shape=(6, 8))
+        with pytest.raises(ValueError, match="cannot use concrete extent"):
+            ResolvedSchema(name="Bad", dimensions=dims, coordinates=[], chunk_shape=(-1, 4), shard_shape=(8, 8))

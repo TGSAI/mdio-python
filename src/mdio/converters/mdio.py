@@ -16,6 +16,7 @@ from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy.blocked_io import to_segy
 from mdio.segy.creation import concat_files
 from mdio.segy.creation import mdio_spec_to_segy
+from mdio.segy.creation import validate_local_output_path
 from mdio.segy.utilities import project_headers_to_segy_spec
 from mdio.segy.utilities import segy_export_rechunker
 
@@ -81,6 +82,7 @@ def mdio_to_segy(  # noqa: PLR0912, PLR0913, PLR0915
 
     input_path = _normalize_path(input_path)
     output_path = _normalize_path(output_path)
+    validate_local_output_path(output_path)
 
     dask_client: distributed.Client | None = None
     if isinstance(client, str):

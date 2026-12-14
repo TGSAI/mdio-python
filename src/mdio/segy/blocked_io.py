@@ -19,17 +19,18 @@ from mdio.constants import OBSTORE_CLIENT
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
+from mdio.segy._obstore import require_obstore
+from mdio.segy._obstore import validate_obstore_client
 from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import iter_spawn_pool
 from mdio.segy._pool import memory_bounded_worker_count
 from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
+from mdio.segy._shard_writer import SHARD_WRITE_CONCURRENCY
 from mdio.segy._shard_writer import ShardLayout
-from mdio.segy._shard_writer import require_obstore
 from mdio.segy._stats import StatsAccumulator
-from mdio.segy._trace_fetch import FETCH_BATCH_REQUESTS
-from mdio.segy._trace_fetch import FETCH_REQUEST_BYTES
+from mdio.segy._trace_fetch import FETCH_BATCH_BYTES
 from mdio.segy._workers import trace_worker
 from mdio.segy._workers import trace_worker_init
 from mdio.segy.creation import SegyPartRecord
@@ -43,7 +44,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from segy import SegyFactory
     from upath import UPath
-    from xarray import Dataset as xr_Dataset
     from zarr import Array as zarr_Array
 
     from mdio.builder.schemas.v1.stats import SummaryStatistics
@@ -73,20 +73,22 @@ def _direct_shard_worker_bytes(
     """Estimate peak resident bytes of a worker streaming shards through ``ShardColumn``.
 
     Because ``ShardColumn`` streams encoded inner chunks straight into ``obstore`` writers as each
-    spatial block is read, persistent shard-buffer memory is bounded by one ``obstore`` part buffer
-    per active time shard rather than the full shard column's compressed data.
+    spatial block is read, persistent shard-buffer memory is bounded by the active accumulation
+    buffer plus ``SHARD_WRITE_CONCURRENCY`` in-flight part buffers per time shard rather than the
+    full shard column's uncompressed data.
     """
     n_samples = int(worker_block[-1])
     trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
     region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
-    column_traces = int(np.prod(inner_chunks[:-1], dtype=np.int64))
+    effective_inner_spatial = tuple(min(c, b) for c, b in zip(inner_chunks[:-1], worker_block[:-1], strict=True))
+    column_traces = int(np.prod(effective_inner_spatial, dtype=np.int64))
     chunk_bytes = int(np.prod(inner_chunks, dtype=np.int64)) * dtype.itemsize
     n_time_shards = -(-n_samples // shards[-1])
-    stream_buffer_bytes = n_time_shards * SHARD_STREAM_BUFFER_BYTES
+    stream_buffer_bytes = n_time_shards * SHARD_STREAM_BUFFER_BYTES * (1 + SHARD_WRITE_CONCURRENCY)
     header_bytes = 2 * region_traces * TRACE_HEADER_BYTES
     read_phase_bytes = column_traces * trace_bytes + min(
         column_traces * trace_bytes,
-        FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES,
+        FETCH_BATCH_BYTES,
     )
     return WORKER_BASE_BYTES + stream_buffer_bytes + header_bytes + chunk_bytes + read_phase_bytes
 
@@ -97,24 +99,9 @@ def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generi
     trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
     region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
     region_data_bytes = region_traces * n_samples * dtype.itemsize
-    fetch_window_bytes = min(region_traces * trace_bytes, FETCH_BATCH_REQUESTS * FETCH_REQUEST_BYTES)
+    fetch_window_bytes = min(region_traces * trace_bytes, FETCH_BATCH_BYTES)
     # In-place fetch_traces buffer + bounded cat_ranges window + dense Zarr write (~2x).
     return WORKER_BASE_BYTES + region_traces * trace_bytes + fetch_window_bytes + 2 * region_data_bytes
-
-
-def _memory_bounded_worker_count(requested_workers: int, worker_bytes: int) -> int:
-    """Bound sharded worker processes so their estimated resident memory fits on the host."""
-    return memory_bounded_worker_count(
-        requested_workers,
-        worker_bytes,
-        memory=virtual_memory(),
-        label="sharded import",
-    )
-
-
-def _blosc_threads_per_worker(import_cpus: int, num_workers: int) -> int:
-    """Assign spare CPU cores to C-Blosc compression without exceeding ``import_cpus``."""
-    return blosc_threads_per_worker(import_cpus, num_workers)
 
 
 def _plan_ingest(
@@ -125,9 +112,10 @@ def _plan_ingest(
 ) -> _IngestPlan:
     """Compute worker tiling and RAM-bounded concurrency from the target Zarr array.
 
-    Both the parent planner and spawned workers evaluate :meth:`ShardLayout.try_from_array` against
-    the same immutable store metadata when ``use_obstore=True``, so the worker execution strategy
-    matches the memory estimate used here.
+    The parent planner vets eligibility via :meth:`ShardLayout.try_from_array` when
+    ``use_obstore=True``, and spawned workers verify the same immutable store metadata with
+    :meth:`ShardLayout.from_array` (failing fast on mismatch) so worker execution matches the
+    memory budget computed here.
     """
     if use_obstore:
         require_obstore()
@@ -148,7 +136,7 @@ def _plan_ingest(
             worker_chunks=worker_chunks,
             num_blocks=num_blocks,
             num_workers=requested_workers,
-            blosc_threads=_blosc_threads_per_worker(import_cpus, requested_workers),
+            blosc_threads=blosc_threads_per_worker(import_cpus, requested_workers),
             unit="block",
             use_obstore=False,
         )
@@ -164,12 +152,17 @@ def _plan_ingest(
         )
     else:
         worker_bytes = _dense_worker_bytes(effective_block, data_array.dtype)
-    num_workers = _memory_bounded_worker_count(requested_workers, worker_bytes)
+    num_workers = memory_bounded_worker_count(
+        requested_workers,
+        worker_bytes,
+        memory=virtual_memory(),
+        label="sharded import",
+    )
     return _IngestPlan(
         worker_chunks=worker_chunks,
         num_blocks=num_blocks,
         num_workers=num_workers,
-        blosc_threads=_blosc_threads_per_worker(import_cpus, num_workers),
+        blosc_threads=blosc_threads_per_worker(import_cpus, num_workers),
         unit="shard",
         use_obstore=shard_layout is not None,
     )
@@ -199,21 +192,19 @@ def _run_ingest_pool(
     return stats.finalize()
 
 
-def to_zarr(  # noqa: PLR0913
+def to_zarr(
     segy_file_kwargs: SegyFileArguments,
     output_path: UPath,
     grid_map: zarr_Array,
-    dataset: xr_Dataset,
     data_variable_name: str,
     client: Literal["obstore"] | None = None,
 ) -> SummaryStatistics:
-    """Blocked I/O from SEG-Y to chunked `xarray.Dataset`.
+    """Blocked I/O from SEG-Y to a staged MDIO Zarr store.
 
     Args:
         segy_file_kwargs: SEG-Y file arguments.
         output_path: Output universal path for the output MDIO dataset.
         grid_map: Zarr array with grid map for the traces.
-        dataset: Handle for xarray.Dataset we are writing trace data
         data_variable_name: Name of the data variable in the dataset.
         client: Storage backend client. ``None`` uses standard fsspec/Zarr writes; ``"obstore"``
             opts into experimental direct streaming ``obstore`` shard writes.
@@ -221,15 +212,13 @@ def to_zarr(  # noqa: PLR0913
     Returns:
         SummaryStatistics over all ingested non-zero samples.
 
-    Raises:
+    Raises:  # noqa: DOC502
         ValueError: If ``client`` is not ``None`` or ``"obstore"``.
+        ImportError: If ``client="obstore"`` is requested without ``obstore`` installed.
     """
-    if client is not None and client != OBSTORE_CLIENT:
-        msg = f"Unsupported client {client!r}. Expected None or {OBSTORE_CLIENT!r}."
-        raise ValueError(msg)
+    validate_obstore_client(client)
 
     settings = MDIOSettings()
-    data = dataset[data_variable_name]
 
     zarr_format = zarr.config.get("default_zarr_format")
     use_consolidated = zarr_format == ZarrFormat.V2
@@ -244,7 +233,7 @@ def to_zarr(  # noqa: PLR0913
     )
     data_array = zarr_group[data_variable_name]
     plan = _plan_ingest(data_array, settings.import_cpus, use_obstore=(client == OBSTORE_CLIENT))
-    chunk_iter = ChunkIterator(shape=data_array.shape, chunks=plan.worker_chunks, dim_names=data.dims)
+    chunk_iter = ChunkIterator(shape=data_array.shape, chunks=plan.worker_chunks)
 
     # Open the SEG-Y file, Zarr output handles, and transfer the compressed grid map once per worker
     # via the initializer. The grid map stays a compressed in-memory Zarr array and is sliced lazily
