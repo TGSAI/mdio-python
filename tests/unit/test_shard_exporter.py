@@ -118,8 +118,6 @@ class TestExportPlanning:
         """Unified N-D windowed offset planning matches exact C-order trace ranks from 1D to 5D."""
         rng = np.random.default_rng(100 + len(shape) + window_bytes)
         mask = rng.random(shape) > 0.45
-        if not np.any(mask):
-            mask[(0,) * len(shape)] = True
 
         expected_total = int(mask.sum())
         rank_grid = (np.cumsum(mask.ravel(), dtype=np.int64) - 1).reshape(shape)
@@ -258,13 +256,11 @@ class TestShardedExportValidationAndGates:
         grp = zarr.open_group(mdio_dir, mode="r+")
         for attr_key, attr_val in (("scale_factor", 2.0), ("add_offset", 1.0), ("_FillValue", -999.0)):
             grp["amplitude"].attrs[attr_key] = attr_val
-            try:
-                caplog.clear()
-                with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
-                    assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / f"cf_{attr_key}.sgy")
-                assert "CF mask/scale coding" in caplog.text
-            finally:
-                del grp["amplitude"].attrs[attr_key]
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
+                assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / f"cf_{attr_key}.sgy")
+            assert "CF mask/scale coding" in caplog.text
+            del grp["amplitude"].attrs[attr_key]
 
     @_REQUIRES_OBSTORE
     @_REQUIRES_PWRITE

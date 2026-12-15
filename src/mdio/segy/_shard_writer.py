@@ -101,8 +101,7 @@ class ShardColumn:
         _exc_val: BaseException | None,
         _exc_tb: TracebackType | None,
     ) -> None:
-        if not self._flushed:
-            self.abort()
+        self.abort()
 
     def _wait_slot(self, shard_index: int) -> None:
         """Propagate a failed write before queuing more bytes on this writer."""
@@ -185,10 +184,8 @@ class ShardColumn:
             S3/GCS any multipart parts already uploaded beyond ``SHARD_STREAM_BUFFER_BYTES`` remain
             incomplete until the bucket's incomplete-multipart-upload lifecycle rule expires them.
         """
-        self._release()
-
-    def _release(self) -> None:
-        """Drain outstanding operations before dropping the writer buffers."""
+        if self._flushed:
+            return
         self._flushed = True
         futures_wait([f for f in self._in_flight if f is not None])
         self._in_flight.clear()
@@ -208,12 +205,10 @@ class ShardColumn:
                 for i, writer in enumerate(self._writers)
                 if writer is not None
             ]
+            loop = get_obstore_loop()
             for i, writer, index_bytes in pending:
-                self._in_flight[i] = asyncio.run_coroutine_threadsafe(
-                    _close_shard_async(writer, index_bytes), get_obstore_loop()
-                )
+                self._in_flight[i] = asyncio.run_coroutine_threadsafe(_close_shard_async(writer, index_bytes), loop)
             for i, _, _ in pending:
                 self._wait_slot(i)
         finally:
-            if not self._flushed:
-                self._release()
+            self.abort()

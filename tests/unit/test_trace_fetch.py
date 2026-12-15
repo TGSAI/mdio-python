@@ -38,7 +38,7 @@ def _write_segy(
     data_format: SegyScalarType,
     num_traces: int = 24,
     num_samples: int = 16,
-) -> tuple[SegyFileWrapper, np.ndarray]:
+) -> SegyFileWrapper:
     """Create a small SEG-Y file with deterministic trace amplitudes."""
     spec = get_segy_standard(1.0)
     spec.endianness = endianness
@@ -57,7 +57,7 @@ def _write_segy(
         fp.write(factory.create_binary_header())
         fp.write(factory.create_traces(headers, samples))
 
-    return SegyFileWrapper(path, spec=spec), samples
+    return SegyFileWrapper(path, spec=spec)
 
 
 class TestFetchTraces:
@@ -79,7 +79,7 @@ class TestFetchTraces:
         data_format: SegyScalarType,
     ) -> None:
         """Batched ``cat_ranges`` fetch matches ``SegyFileWrapper.trace`` bit-for-bit."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / f"{endianness.value}_{data_format.value}.sgy",
             endianness=endianness,
             data_format=data_format,
@@ -99,7 +99,7 @@ class TestFetchTraces:
 
     def test_short_read_raises_os_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Truncated range responses raise ``OSError``."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / "short.sgy",
             endianness=Endianness.BIG,
             data_format=SegyScalarType.FLOAT32,
@@ -121,7 +121,7 @@ class TestFetchTraces:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """When a decode transform changes ``itemsize``, ``fetch_traces`` does not view-corrupt."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / "widen.sgy",
             endianness=Endianness.BIG,
             data_format=SegyScalarType.FLOAT32,
@@ -153,7 +153,7 @@ class TestFetchTraces:
 
     def test_empty_and_out_of_bounds_indexes(self, tmp_path: Path) -> None:
         """Empty index arrays decode cleanly and negative/out-of-range indexes raise IndexError."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / "bounds.sgy",
             endianness=Endianness.BIG,
             data_format=SegyScalarType.IBM32,
@@ -177,7 +177,7 @@ class TestFetchTraces:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Small non-contiguous runs within the byte budget coalesce into one ``cat_ranges`` call."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / "scattered.sgy",
             endianness=Endianness.BIG,
             data_format=SegyScalarType.FLOAT32,
@@ -206,7 +206,7 @@ class TestFetchTraceHeaders:
 
     def test_empty_and_out_of_bounds_ranges(self, tmp_path: Path) -> None:
         """Empty trace ranges decode cleanly; invalid bounds raise IndexError."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / "hdr_bounds.sgy",
             endianness=Endianness.BIG,
             data_format=SegyScalarType.FLOAT32,
@@ -222,7 +222,7 @@ class TestFetchTraceHeaders:
 
     def test_short_read_raises_os_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Truncated range responses during header scans raise ``OSError``."""
-        segy_file, _ = _write_segy(
+        segy_file = _write_segy(
             tmp_path / "hdr_short.sgy",
             endianness=Endianness.BIG,
             data_format=SegyScalarType.FLOAT32,
@@ -265,7 +265,7 @@ class TestRangeBufferHooks:
     def segy_20(self, tmp_path: Path) -> _SegyFixture:
         """Create a 20-trace SEG-Y file and snapshot its reference traces."""
         path = tmp_path / "hook.sgy"
-        segy_file, _ = _write_segy(path, endianness=Endianness.BIG, data_format=SegyScalarType.FLOAT32, num_traces=20)
+        segy_file = _write_segy(path, endianness=Endianness.BIG, data_format=SegyScalarType.FLOAT32, num_traces=20)
         return path, segy_file, segy_file.trace[:]
 
     @staticmethod

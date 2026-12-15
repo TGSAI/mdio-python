@@ -135,11 +135,7 @@ def validate_zarr_v3_for_sharding(variable_name: str, zarr_format: int | None = 
 
 def _get_zarr_shards(var: Variable) -> tuple[int, ...] | None:
     """Get the shard (storage-object) shape for a variable, or None when it isn't sharded."""
-    if (
-        var.metadata is not None
-        and isinstance(var.metadata.chunk_grid, RegularChunkGrid)
-        and var.metadata.chunk_grid.configuration.shard_shape is not None
-    ):
+    if var.metadata is not None and isinstance(var.metadata.chunk_grid, RegularChunkGrid):
         return var.metadata.chunk_grid.configuration.shard_shape
     return None
 
@@ -216,7 +212,7 @@ def _build_data_array(v: Variable, all_named_dims: dict[str, NamedDimension]) ->
     if shards is not None:
         # Sharded: Dask blocks MUST align to shard boundaries so xarray's to_zarr safe-chunks
         # guard accepts parallel writes without overlapping multiple Dask chunks.
-        lazy_chunks = tuple(shards)
+        lazy_chunks = shards
     elif shape != original_chunks:
         auto_chunks = normalize_chunks("auto", shape=shape, dtype=dtype, previous_chunks=original_chunks)
         uniform_auto = tuple(dim_chunks[0] for dim_chunks in auto_chunks)

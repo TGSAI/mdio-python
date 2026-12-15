@@ -6,7 +6,6 @@ import asyncio
 import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from typing import Any
 
 import numpy as np
 import pytest
@@ -151,7 +150,6 @@ class TestShardColumnStoreAgnostic:
 
         assert_array_equal(arr[:], expected)
         if store_kind == "local":
-            # Empty shard (1, 1, 1) must never be written to disk.
             assert not (tmp_path / "local.zarr" / "c" / "1" / "1" / "1").exists()
 
     def test_evolved_index_codec_roundtrip(self) -> None:
@@ -367,7 +365,6 @@ class TestShardColumnStreaming:
             column.write((slice(4, 8), slice(0, 4)), live, samples_b)
             assert all(w is not None for w in column._writers)
             column.flush()
-            # Flush committed and released all writers and index tables.
             assert all(w is None for w in column._writers)
 
         assert_array_equal(arr[:4, :4, :], samples_a.reshape((4, 4, 96)))
@@ -488,7 +485,6 @@ class TestShardColumnStreaming:
             with pytest.raises(RuntimeError, match="simulated write failure"):
                 column.write((slice(4, 8), slice(0, 4)), live, samples)
 
-        # Neither time shard 0 nor time shard 1 should have been committed.
         for key in ("c/0/0/0", "c/0/0/1"):
             with pytest.raises(FileNotFoundError):
                 obstore.head(mem, key)
@@ -737,7 +733,7 @@ class TestIngestPlanning:
             coordinate_scalar=1,
         )
 
-        observed: dict[str, Any] = {}
+        observed: dict[str, object] = {}
 
         def _fake_to_zarr(**kwargs: object) -> None:
             observed["live_mask"] = grid.live_mask

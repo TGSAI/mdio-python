@@ -38,21 +38,15 @@ FETCH_BATCH_BYTES = 8 * FETCH_REQUEST_BYTES
 
 def _resolve_range_reader(segy_file: SegyFile) -> _RangeBufferReader:
     """Resolve the byte-range reader for ``segy_file`` with optional direct buffer support."""
-    direct = getattr(segy_file, "read_range_buffers", None)
-    if callable(direct):
-        return cast("_RangeBufferReader", direct)
-
-    # Narrow compatibility with experimental segy builds that attach StorageBackend on `_storage`.
-    storage = getattr(segy_file, "_storage", None)
-    compat = getattr(storage, "read_range_buffers", None)
-    if callable(compat):
-        return cast("_RangeBufferReader", compat)
-
-    # Released segy versions have no range hook. MDIO's wrapper binds one
-    # lazily when the caller selected client="obstore".
-    reader = getattr(segy_file, "obstore_reader", None)
-    if callable(reader):
-        return cast("_RangeBufferReader", reader)
+    # Check direct/storage hooks lazily before MDIO's obstore_reader cached_property and fsspec fallback.
+    for target, attr in (
+        (segy_file, "read_range_buffers"),
+        (getattr(segy_file, "_storage", None), "read_range_buffers"),
+        (segy_file, "obstore_reader"),
+    ):
+        candidate = getattr(target, attr, None)
+        if callable(candidate):
+            return cast("_RangeBufferReader", candidate)
 
     def _fsspec_read_ranges(starts: list[int], ends: list[int]) -> Sequence[Buffer]:
         blobs: list[bytes] = segy_file.fs.cat_ranges(
@@ -179,8 +173,7 @@ def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> He
         raw_traces = raw.reshape(count, itemsize)
         header_bytes[row : row + count] = raw_traces[:, header_offset : header_offset + header_itemsize]
 
-    decoded = segy_file.accessors.header_decode_pipeline.apply(headers)
-    return HeaderArray(decoded)
+    return HeaderArray(segy_file.accessors.header_decode_pipeline.apply(headers))
 
 
 def fetch_traces(

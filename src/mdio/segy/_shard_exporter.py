@@ -162,8 +162,8 @@ def _export_worker_bytes(
     else:
         eff_shard = layout.shard_shape[:-1]
         eff_chunk = layout.chunk_shape[:-1]
-    shard_traces = int(np.prod(eff_shard, dtype=np.int64))
-    block_traces = int(np.prod(eff_chunk, dtype=np.int64))
+    shard_traces = math.prod(eff_shard)
+    block_traces = math.prod(eff_chunk)
     header_region_bytes = 2 * shard_traces * TRACE_HEADER_BYTES
     # Double-buffered inner spatial block (current decode + prefetched ranges + SEG-Y serialization).
     block_pipeline_bytes = 3 * block_traces * trace_bytes
@@ -265,7 +265,7 @@ def _decode_and_write_block(  # noqa: PLR0913
     layout = state.layout
     block_live = shard_live_mask[block_slices]
     live_positions = np.nonzero(block_live)
-    n_live = int(len(live_positions[0]))
+    n_live = len(live_positions[0])
     if n_live == 0:
         return 0
 
@@ -405,11 +405,11 @@ def _run_in_process_tasks(
     numcodecs.blosc.set_nthreads(target_blosc)
 
     try:
-        traces_written = 0
         if not multi_threaded:
-            for task in tqdm(tasks, total=len(tasks), unit="shard", desc="Exporting shards"):
-                traces_written += _export_shard_with_state(state, task)
-            return traces_written
+            return sum(
+                _export_shard_with_state(state, task)
+                for task in tqdm(tasks, total=len(tasks), unit="shard", desc="Exporting shards")
+            )
 
         # Give each thread its own SegyFactory so create_traces does not share mutable spec state.
         thread_local = threading.local()
@@ -466,8 +466,7 @@ def _resolve_sharded_store(
     zarr_group: zarr_Group,
 ) -> tuple[str, zarr_Array[Any], ShardLayout] | None:
     """Validate MDIO Zarr group eligibility and return ``(var_name, data_array, layout)``."""
-    attrs = dict(zarr_group.attrs)
-    attributes = attrs.get("attributes")
+    attributes = zarr_group.attrs.get("attributes")
     if not isinstance(attributes, dict) or "defaultVariableName" not in attributes:
         logger.warning(
             "MDIO store lacks 'attributes.defaultVariableName'; falling back to standard fsspec/Dask export."

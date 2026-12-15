@@ -209,11 +209,8 @@ class ShardLayout:
     def column_paths(self, shard_spatial: tuple[int, ...], n_samples: int) -> list[str]:
         """Return object-store keys for all time shards in one spatial shard column."""
         n_time_shards = -(-n_samples // self.shard_shape[-1])
-        prefix = self.key_prefix
-        return [
-            f"{prefix}/{chunk_key}" if prefix else chunk_key
-            for chunk_key in (self.metadata.encode_chunk_key((*shard_spatial, t)) for t in range(n_time_shards))
-        ]
+        keys = (self.metadata.encode_chunk_key((*shard_spatial, t)) for t in range(n_time_shards))
+        return [f"{self.key_prefix}/{key}" for key in keys] if self.key_prefix else list(keys)
 
     def encode_chunk(self, chunk: NDArray[Any]) -> NDArray[Any] | None:
         """Encode one inner chunk, returning ``None`` when elided as empty."""
