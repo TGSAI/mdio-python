@@ -14,12 +14,14 @@ from fsspec.utils import get_protocol
 from segy import SegyFile
 from segy.config import SegyFileSettings
 
-from mdio.segy._async import start_async_loop
+from mdio.segy._async import storage_loop
 from mdio.segy._obstore import open_range_reader
 from mdio.segy.scalar import _get_coordinate_scalar
 
 if TYPE_CHECKING:
+    from collections.abc import Buffer
     from collections.abc import Callable
+    from collections.abc import Sequence
     from pathlib import Path
 
     from numpy import int32
@@ -80,7 +82,7 @@ class SegyFileWrapper(SegyFile):
         fs_class = fsspec.get_filesystem_class(get_protocol(str(url)))
         if issubclass(fs_class, AsyncFileSystem):
             settings = settings or SegyFileSettings()
-            options = {**(settings.storage_options or {}), "loop": start_async_loop("segy")}
+            options = {**(settings.storage_options or {}), "loop": storage_loop("segy")}
             settings = settings.model_copy(update={"storage_options": options})
         super().__init__(url=str(url), spec=spec, settings=settings, header_overrides=header_overrides)
         self._use_obstore = use_obstore
@@ -89,6 +91,13 @@ class SegyFileWrapper(SegyFile):
     def obstore_reader(self) -> Callable[[list[int], list[int]], list[Bytes]] | None:
         """Open direct range access once, only in workers actually fetching traces."""
         return open_range_reader(self.fs, self.url) if self._use_obstore else None
+
+    def read_ranges(self, starts: list[int], ends: list[int]) -> Sequence[Buffer]:
+        """Fetch a batch of byte ranges using the resolved backend."""
+        if self.obstore_reader is not None:
+            return self.obstore_reader(starts, ends)
+        blobs: list[bytes] = self.fs.cat_ranges([self.url] * len(starts), starts, ends, on_error="raise")
+        return blobs
 
 
 def get_segy_file_info(segy_file_kwargs: SegyFileArguments) -> SegyFileInfo:

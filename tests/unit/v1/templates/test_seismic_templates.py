@@ -104,6 +104,28 @@ class TestSeismicTemplates:
         with pytest.raises(ValueError, match="shard_shape.*must contain positive integers or -1"):
             template.full_shard_shape = (64, -2)
 
+    def test_invalid_sharding_does_not_resolve_template_chunks(self) -> None:
+        """Reject concrete shards on full-axis chunks before recording build sizes."""
+        template = Seismic2DPostStackTemplate("time")
+        template.full_chunk_shape = (4, -1)
+        template.full_shard_shape = (8, 16)
+
+        with pytest.raises(ValueError, match="cannot use concrete extent"):
+            template.build_dataset("invalid", sizes=(8, 8))
+
+        assert template.full_chunk_shape == (4, -1)
+
+    def test_failed_build_retains_previous_chunk_shape(self) -> None:
+        """A failure after resolving chunks must not replace the last successful sizes."""
+        template = Seismic2DPostStackTemplate("time")
+        template.full_chunk_shape = (4, -1)
+        template.build_dataset("valid", sizes=(8, 16))
+
+        with pytest.raises(ValueError, match="greater than 0"):
+            template.build_dataset("invalid", sizes=(0, 32))
+
+        assert template.full_chunk_shape == (4, 16)
+
     def test_all_templates_inherit_from_abstract(self) -> None:
         """Test that all concrete templates inherit from AbstractDatasetTemplate."""
         registry = TemplateRegistry()
@@ -143,8 +165,48 @@ class TestSeismicTemplates:
             def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
                 self._var_chunk_shape = shape
 
-        dataset = _CustomChunkTemplate("time").build_dataset("Custom", sizes=(50, 64))
+        template = _CustomChunkTemplate("time")
+        template.full_shard_shape = (32, 64)
+        dataset = template.build_dataset("Custom", sizes=(50, 64))
         amp = next(v for v in dataset.variables if v.name == "amplitude")
         assert amp.metadata is not None
         assert amp.metadata.chunk_grid is not None
         assert amp.metadata.chunk_grid.configuration.chunk_shape == (16, 32)
+        assert amp.metadata.chunk_grid.configuration.shard_shape == (32, 64)
+
+    def test_build_dataset_passes_current_sizes_to_legacy_getter(self) -> None:
+        """Size-dependent chunk getters see each build's sizes, including on reuse."""
+
+        class _SizedChunkTemplate(Seismic2DPostStackTemplate):
+            @property
+            def full_chunk_shape(self) -> tuple[int, ...]:
+                return (4, self._dim_sizes[1] // 2)
+
+            @full_chunk_shape.setter
+            def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
+                self._var_chunk_shape = shape
+
+        template = _SizedChunkTemplate("time")
+        template.full_chunk_shape = (4, -1)
+        for size in (16, 32):
+            dataset = template.build_dataset("Custom", sizes=(8, size))
+            amp = next(v for v in dataset.variables if v.name == "amplitude")
+            assert amp.metadata is not None
+            assert amp.metadata.chunk_grid is not None
+            assert amp.metadata.chunk_grid.configuration.chunk_shape == (4, size // 2)
+            assert template.configured_chunk_shape == (4, -1)
+
+    def test_build_dataset_setter_only_override_still_validates_placeholders(self) -> None:
+        """Overriding only the setter creates a new property descriptor with the default getter."""
+
+        class _CustomSetterTemplate(Seismic2DPostStackTemplate):
+            @AbstractDatasetTemplate.full_chunk_shape.setter
+            def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
+                self._var_chunk_shape = shape
+
+        template = _CustomSetterTemplate("time")
+        template.full_chunk_shape = (4, -1)
+        template.full_shard_shape = (8, 16)
+
+        with pytest.raises(ValueError, match="cannot use concrete extent"):
+            template.build_dataset("Custom", sizes=(8, 8))

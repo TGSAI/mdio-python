@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
-from functools import cache
-from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
 from segy.arrays import HeaderArray
 from zarr import open_group as zarr_open_group
 
-from mdio.constants import fill_value_map
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
-from mdio.segy._pool import configure_worker_threading
 from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_writer import ShardColumn
+from mdio.segy._stats import StatsAccumulator
 from mdio.segy._stats import summarize_samples
 from mdio.segy._trace_fetch import fetch_trace_headers
 from mdio.segy._trace_fetch import fetch_traces
@@ -25,61 +21,25 @@ from mdio.segy.file import SegyFileArguments
 from mdio.segy.file import SegyFileWrapper
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from typing import Any
 
     from zarr import Array as zarr_Array
+    from zarr import Group as zarr_Group
 
+    from mdio.segy._shard_layout import ShardGeometry
     from mdio.segy._stats import ChunkStats
 
-logger = logging.getLogger(__name__)
 
-
-_get_header_scan_file: Callable[[], SegyFileWrapper] | None = None
-
-
-def header_scan_worker_init(segy_file_kwargs: SegyFileArguments) -> None:
-    """Configure a lazy SEG-Y handle shared by all header scans in this process.
-
-    Args:
-        segy_file_kwargs: Arguments used to open the :class:`SegyFileWrapper` instance.
-    """
-    global _get_header_scan_file  # noqa: PLW0603
-    # Open inside a task so the caller gets the original exception instead of BrokenProcessPool.
-    _get_header_scan_file = cache(partial(SegyFileWrapper, **segy_file_kwargs))
-
-
-def header_scan_worker(
-    segy_file_kwargs: SegyFileArguments | None,
+def scan_header_block(
+    segy_file: SegyFileWrapper,
     trace_range: tuple[int, int],
     subset: tuple[str, ...] | None = None,
 ) -> HeaderArray:
-    """Header scan worker.
-
-    Reuses the per-process handle configured by :func:`header_scan_worker_init` when running
-    inside the header-scan pool; falls back to opening ``SegyFileWrapper`` when called directly.
-
-    Args:
-        segy_file_kwargs: Arguments to open SegyFile instance, or None when pre-initialized.
-        trace_range: Tuple consisting of the trace ranges to read.
-        subset: Tuple of header names to filter and keep.
-
-    Returns:
-        HeaderArray parsed from SEG-Y library.
-
-    Raises:
-        RuntimeError: If neither ``segy_file_kwargs`` nor prior worker initialization was provided.
-    """
+    """Read, filter, and pack one range of trace headers from an open ``SegyFileWrapper``."""
     settings = MDIOSettings()
 
-    if segy_file_kwargs is not None:
-        segy_file = SegyFileWrapper(**segy_file_kwargs)
-    elif _get_header_scan_file is not None:
-        segy_file = _get_header_scan_file()
-    else:
-        msg = "header_scan_worker requires segy_file_kwargs or prior header_scan_worker_init()."
-        raise RuntimeError(msg)
-
-    if settings.cloud_native:
+    # The regular SEG-Y indexer rejects empty slices. Decode an empty range for its dtype.
+    if settings.cloud_native or trace_range[0] == trace_range[1]:
         trace_header = fetch_trace_headers(segy_file, trace_range)
     else:
         trace_header = segy_file.header[slice(*trace_range)]
@@ -89,33 +49,47 @@ def header_scan_worker(
         trace_header = trace_header[list(subset)]
 
     # Get non-void fields from dtype and copy to new array for memory efficiency
-    fields = trace_header.dtype.fields
-    non_void_fields = [(name, dtype) for name, (dtype, _) in fields.items()]
-    new_dtype = np.dtype(non_void_fields)
+    dtype = trace_header.dtype
+    new_dtype = np.dtype([(name, dtype[name]) for name in dtype.names or ()])
 
-    # Copy to non-padded memory, ndmin is to handle the case where there is 1 trace in block
-    # (singleton) so we can concat and assign stuff later.
-    trace_header = np.array(trace_header, dtype=new_dtype, ndmin=1)
+    # Keep even a single trace one-dimensional for assignment into the scan result.
+    return HeaderArray(np.array(trace_header, dtype=new_dtype, ndmin=1))
 
-    return HeaderArray(trace_header)  # wrap back so we can use aliases
+
+def open_scan_file(config: SegyFileArguments) -> SegyFileWrapper:
+    """Open the SEG-Y file once per header scanner."""
+    return SegyFileWrapper(**config)
+
+
+@dataclass(frozen=True, slots=True)
+class TraceWorkerConfig:
+    """Picklable per-ingest configuration passed once to each worker."""
+
+    segy_file_kwargs: SegyFileArguments
+    output_path: str
+    storage_options: dict[str, Any] | None
+    use_consolidated: bool
+    data_variable_name: str
+    grid_map: zarr_Array[Any]
+    direct_write_layout: ShardGeometry | None
 
 
 @dataclass(frozen=True, slots=True)
 class _WorkerState:
-    """Per-process handles initialized once by :func:`trace_worker_init`."""
+    """Handles for a single trace worker."""
 
     segy_file: SegyFileWrapper
-    data_array: zarr_Array
-    header_array: zarr_Array | None
-    raw_header_array: zarr_Array | None
-    grid_map: zarr_Array
+    data_array: zarr_Array[Any]
+    header_array: zarr_Array[Any] | None
+    raw_header_array: zarr_Array[Any] | None
+    grid_map: zarr_Array[Any]
     shard_layout: ShardLayout | None
 
 
 class _RegionBuffer:
     """Preallocated spatial buffer paired with its target Zarr array."""
 
-    def __init__(self, array: zarr_Array, shape: tuple[int, ...]) -> None:
+    def __init__(self, array: zarr_Array[Any], shape: tuple[int, ...]) -> None:
         self._array = array
         self._buf = np.full(shape, array.fill_value)
 
@@ -161,69 +135,39 @@ class _HeaderBuffers:
             self._raw_headers.flush(spatial_slices)
 
 
-# Per-worker process state populated once by `trace_worker_init`. Keeping the SEG-Y handle,
-# Zarr array handles, and the (compressed, in-memory) grid map here lets us pickle them a single
-# time per worker via the pool initializer instead of once per submitted block.
-_worker_state: _WorkerState | None = None
-
-
-def trace_worker_init(  # noqa: PLR0913
-    segy_file_kwargs: SegyFileArguments,
-    output_path: str,
-    storage_options: dict[str, object] | None,
-    use_consolidated: bool,
-    data_variable_name: str,
-    grid_map: zarr_Array,
-    blosc_threads: int = 1,
-    use_obstore: bool = False,
-) -> None:
-    """Initialize per-process state for trace ingestion workers.
-
-    Used as the `ProcessPoolExecutor` initializer so the SEG-Y file, Zarr output handles, and grid
-    map are opened/transferred once per worker process rather than re-pickled for every block.
+def build_trace_worker_state(
+    config: TraceWorkerConfig,
+    *,
+    zarr_group: zarr_Group | None = None,
+) -> _WorkerState:
+    """Build trace-ingestion handles without mutating process-global threading settings.
 
     Args:
-        segy_file_kwargs: Arguments to open the SegyFile instance.
-        output_path: POSIX path to the output MDIO Zarr store.
-        storage_options: fsspec storage options for the output store.
-        use_consolidated: Whether to open the group with consolidated metadata (Zarr V2).
-        data_variable_name: Name of the data variable in the dataset.
-        grid_map: Compressed in-memory Zarr array mapping live traces to their positions.
-        blosc_threads: C-Blosc thread count per worker process (1 when unthrottled; >1 when spare
-            CPU cores are available due to RAM-bounded or small-block worker counts).
-        use_obstore: Whether to use experimental streaming ``obstore`` shard writes instead of
-            standard fsspec/Zarr writes.
+        config: Worker configuration describing input SEG-Y, output Zarr store, and grid map.
+        zarr_group: Optional already-open Zarr group to reuse during in-process execution.
 
-    Raises:
-        RuntimeError: If ``use_obstore`` is True but ``data_variable_name`` does not resolve to an
-            ``obstore``-eligible sharded Zarr v3 array.
+    Returns:
+        Initialized :class:`_WorkerState`.
+
     """
-    global _worker_state  # noqa: PLW0603
+    if zarr_group is None:
+        zarr_group = zarr_open_group(
+            config.output_path,
+            mode="r+",
+            storage_options=config.storage_options,
+            use_consolidated=config.use_consolidated,
+        )
 
-    # Keep Zarr single-threaded and bound C-Blosc threads to the planner's per-worker budget so
-    # MDIO__IMPORT__CPU_COUNT is honored without oversubscription or unpredictable memory usage.
-    configure_worker_threading(blosc_threads)
-
-    zarr_group = zarr_open_group(
-        output_path,
-        mode="r+",
-        storage_options=storage_options,
-        use_consolidated=use_consolidated,
-    )
-
-    data_array = zarr_group[data_variable_name]
-    shard_layout: ShardLayout | None = None
-    if use_obstore:
-        shard_layout = ShardLayout.from_array(data_array)
-        if shard_layout is None:
-            msg = f"Expected obstore-eligible sharded Zarr v3 array for {data_variable_name!r} inside ingest worker."
-            raise RuntimeError(msg)
-    _worker_state = _WorkerState(
-        segy_file=SegyFileWrapper(**segy_file_kwargs),
+    data_array = zarr_group.get_array(config.data_variable_name)
+    shard_layout = None
+    if config.direct_write_layout is not None:
+        shard_layout = ShardLayout.open(data_array, config.direct_write_layout)
+    return _WorkerState(
+        segy_file=SegyFileWrapper(**config.segy_file_kwargs),
         data_array=data_array,
-        header_array=zarr_group.get("headers"),
-        raw_header_array=zarr_group.get("raw_headers"),
-        grid_map=grid_map,
+        header_array=zarr_group.get_array("headers") if "headers" in zarr_group else None,
+        raw_header_array=zarr_group.get_array("raw_headers") if "raw_headers" in zarr_group else None,
+        grid_map=config.grid_map,
         shard_layout=shard_layout,
     )
 
@@ -234,13 +178,13 @@ def _write_sharded_region(
     spatial_slices: tuple[slice, ...],
     local_grid_map: np.ndarray,
     not_null: np.ndarray,
-) -> list[ChunkStats]:
+) -> ChunkStats | None:
     """Read one spatial shard column by inner chunks, encode inline, and commit its time shards."""
     header_bufs = _HeaderBuffers(state, local_grid_map.shape)
-    chunk_stats: list[ChunkStats] = []
+    stats = StatsAccumulator()
 
     with ShardColumn(shard_layout, spatial_slices, state.data_array.shape[-1]) as column:
-        for block in ChunkIterator(local_grid_map.shape, shard_layout.chunk_shape[:-1]).iter_slices():
+        for block in ChunkIterator(local_grid_map.shape, shard_layout.spec.chunk_shape[:-1]).iter_slices():
             live_mask = not_null[block]
             if not live_mask.any():
                 continue
@@ -254,45 +198,25 @@ def _write_sharded_region(
             region_live = tuple(axis + s.start for axis, s in zip(live, block, strict=True))
             header_bufs.scatter(region_live, traces["header"], block_raw_headers)
             samples = traces["data"]
-            block_stats = summarize_samples(samples)
-            if block_stats is not None:
-                chunk_stats.append(block_stats)
+            stats.add(summarize_samples(samples))
             column.write(block, live, samples)
             del traces, samples, block_raw_headers
 
         column.flush()
     header_bufs.flush(spatial_slices)
-    return chunk_stats
+    return stats.summary()
 
 
-def trace_worker(region_slices: tuple[slice, ...]) -> list[ChunkStats]:
-    """Writes a subset of traces from a region of the dataset of Zarr file.
-
-    Reads its shared inputs (SEG-Y handle, Zarr arrays, grid map) from the per-process state set up
-    by `trace_worker_init`, so only the lightweight `region_slices` tuple is pickled per block.
-
-    Args:
-        region_slices: Per-dimension slices of the dataset region to write to.
-
-    Returns:
-        Per-chunk :class:`ChunkStats` list for order-independent merging across chunks.
-
-    Raises:
-        RuntimeError: If called before :func:`trace_worker_init`.
-    """
-    if _worker_state is None:
-        msg = "trace_worker called before trace_worker_init."
-        raise RuntimeError(msg)
-    state = _worker_state
-
+def run_trace_task(state: _WorkerState, region_slices: tuple[slice, ...]) -> ChunkStats | None:
+    """Write a subset of traces from ``region_slices`` using an initialized :class:`_WorkerState`."""
     spatial_slices = region_slices[:-1]  # minus last (vertical) axis
-    local_grid_map = state.grid_map[spatial_slices]
+    local_grid_map = np.asarray(state.grid_map[spatial_slices])
 
     # The dtype.max is the sentinel value for the grid map.
     # Normally, this is uint32, but some grids need to be promoted to uint64.
-    not_null = local_grid_map != fill_value_map.get(local_grid_map.dtype.name)
+    not_null = local_grid_map != np.iinfo(local_grid_map.dtype).max
     if not not_null.any():
-        return []
+        return None
 
     if state.shard_layout is not None:
         return _write_sharded_region(state, state.shard_layout, spatial_slices, local_grid_map, not_null)
@@ -315,5 +239,4 @@ def trace_worker(region_slices: tuple[slice, ...]) -> list[ChunkStats]:
     tmp_samples[live] = samples
     state.data_array[region_slices] = tmp_samples
 
-    stats = summarize_samples(samples)
-    return [stats] if stats is not None else []
+    return summarize_samples(samples)

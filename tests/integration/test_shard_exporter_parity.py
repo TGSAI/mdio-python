@@ -5,14 +5,17 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from functools import partial
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import dask.array as da
 import numpy as np
 import pytest
 import zarr
+from dask.delayed import delayed
 from segy.factory import SegyFactory
 from segy.schema import HeaderField
 from segy.schema import ScalarType
@@ -24,7 +27,14 @@ from mdio import mdio_to_segy
 from mdio import segy_to_mdio
 from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.builder.template_registry import TemplateRegistry
+from mdio.segy import _shard_exporter
+from mdio.segy._export_plan import _ShardTaskPlanner
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
+
+try:
+    import distributed
+except ImportError:
+    distributed = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -146,9 +156,10 @@ def _assert_export_parity(
 ) -> tuple[Path, Path]:
     fast_sgy = tmp_path / f"{tag}_fast.sgy"
     dask_sgy = tmp_path / f"{tag}_dask.sgy"
-    assert try_export_sharded_to_segy(segy_spec, UPath(mdio_path), fast_sgy, selection_mask) is True
+    expected_bytes = try_export_sharded_to_segy(segy_spec, UPath(mdio_path), fast_sgy, selection_mask)
+    assert expected_bytes is not None
     mdio_to_segy(segy_spec, mdio_path, dask_sgy, selection_mask=selection_mask)
-    assert fast_sgy.stat().st_size == dask_sgy.stat().st_size
+    assert expected_bytes == fast_sgy.stat().st_size == dask_sgy.stat().st_size
     assert _sha256(fast_sgy) == _sha256(dask_sgy)
     return fast_sgy, dask_sgy
 
@@ -171,6 +182,38 @@ def _assert_full_and_masked_parity(  # noqa: PLR0913
 @_REQUIRES_PWRITE
 class TestShardedExportParity:
     """Bit-exact parity between streaming ``obstore`` export and reference Dask export."""
+
+    def test_header_failure_after_shard_commit_blocks_export(self, tmp_path: Path) -> None:
+        """A live mask and committed samples must not make an unfinished store exportable."""
+        spec = _make_spec(_3D_FIELDS)
+        with (
+            patch("mdio.segy._workers._HeaderBuffers.flush", side_effect=OSError("header write failed")),
+            pytest.raises(OSError, match="header write failed"),
+        ):
+            _build_mdio(
+                tmp_path,
+                "incomplete",
+                spec,
+                header_columns=_make_3d_headers([1, 2], [10, 11]),
+                n_samples=8,
+                template_name="PostStack3DTime",
+                chunk_shape=(1, 1, 4),
+                shard_shape=(2, 2, 8),
+                client="obstore",
+                samples=np.ones((4, 8), dtype=np.float32),
+            )
+        mdio_dir = tmp_path / "incomplete.mdio"
+        group = zarr.open_group(mdio_dir, mode="r")
+        np.testing.assert_array_equal(group.get_array("trace_mask")[:], True)
+        np.testing.assert_array_equal(group.get_array("amplitude")[:], 1)
+
+        output = tmp_path / "existing.sgy"
+        output.write_bytes(b"original")
+        clients: tuple[Literal["obstore"] | None, ...] = (None, "obstore")
+        for client in clients:
+            with pytest.raises(RuntimeError, match="SEG-Y ingestion is incomplete"):
+                mdio_to_segy(spec, mdio_dir, output, client=client)
+            assert output.read_bytes() == b"original"
 
     def test_3d_full_and_masked_parity_with_edges_gaps_and_empty_shards(
         self,
@@ -342,7 +385,9 @@ class TestShardedExportParity:
         assert isinstance(attrs, dict)
         var_name = attrs["defaultVariableName"]
         assert isinstance(var_name, str)
-        stats = SummaryStatistics.model_validate_json(group[var_name].attrs["statsV1"])
+        stats_json = group[var_name].attrs["statsV1"]
+        assert isinstance(stats_json, str)
+        stats = SummaryStatistics.model_validate_json(stats_json)
         assert stats.count == expected_count
         assert (mdio_dir / var_name / "c" / "0" / "0" / "0").exists()
         assert not (mdio_dir / var_name / "c" / "0" / "0" / "1").exists()
@@ -405,8 +450,8 @@ class TestShardedExportParity:
         assert fast_out.read_bytes() == dask_out.read_bytes()
         assert (fast_out.stat().st_mode & 0o777) == expected_mode
 
-    def test_daemon_thread_fallback_parity(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Daemonic processes (e.g. Dask/Celery workers) export bit-exactly via ThreadPoolExecutor."""
+    def test_daemon_in_process_fallback_parity(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Daemonic processes (e.g. Dask/Celery workers) export bit-exactly sequentially in-process."""
         monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "4")
         spec = _make_spec(_3D_FIELDS)
         src_sgy, mdio_dir = _build_mdio(
@@ -422,20 +467,142 @@ class TestShardedExportParity:
         )
         daemon_out = tmp_path / "daemon_out.sgy"
         with patch(
-            "mdio.segy._shard_exporter.mp.current_process",
+            "mdio.segy._pool.mp.current_process",
             return_value=SimpleNamespace(daemon=True, pid=os.getpid()),
         ):
-            assert try_export_sharded_to_segy(spec, UPath(mdio_dir), daemon_out) is True
+            assert try_export_sharded_to_segy(spec, UPath(mdio_dir), daemon_out) == src_sgy.stat().st_size
         assert _sha256(daemon_out) == _sha256(src_sgy)
 
 
 class TestShardedExportFallbacks:
     """End-to-end dispatch and fallback tests that run across POSIX and Windows."""
 
+    @pytest.mark.parametrize("client", [None, pytest.param("obstore", marks=[_REQUIRES_OBSTORE, _REQUIRES_PWRITE])])
+    def test_uint8_mask_matches_boolean_selection(self, tmp_path: Path, client: Literal["obstore"] | None) -> None:
+        """Every nonzero mask value selects a trace, including even values greater than one."""
+        spec = _make_spec(_3D_FIELDS)
+        _, mdio_dir = _build_mdio(
+            tmp_path,
+            "uint8",
+            spec,
+            header_columns=_make_3d_headers([1, 2], [10, 11]),
+            n_samples=8,
+            template_name="PostStack3DTime",
+            chunk_shape=(1, 1, 4),
+            shard_shape=(2, 2, 8),
+        )
+        mask = np.array([[0, 2], [1, 255]], dtype=np.uint8)
+        control, output = tmp_path / "bool.sgy", tmp_path / "masked.sgy"
+        mdio_to_segy(spec, mdio_dir, control, selection_mask=mask != 0)
+        mdio_to_segy(spec, mdio_dir, output, selection_mask=mask, client=client)
+        assert output.read_bytes() == control.read_bytes()
+        chunked = zarr.create_array(store={}, data=mask, chunks=(1, 2))
+        mdio_to_segy(spec, mdio_dir, output, selection_mask=chunked, client=client)
+        assert output.read_bytes() == control.read_bytes()
+
+    @pytest.mark.parametrize("client", [None, pytest.param("obstore", marks=[_REQUIRES_OBSTORE, _REQUIRES_PWRITE])])
+    def test_evaluates_lazy_selection_once(self, tmp_path: Path, client: Literal["obstore"] | None) -> None:
+        """Both exporters evaluate a lazy Dask selection once, even across multiple planning windows."""
+        spec = _make_spec(_3D_FIELDS)
+        _, mdio_dir = _build_mdio(
+            tmp_path,
+            "snapshot",
+            spec,
+            header_columns=_make_3d_headers(range(1, 5), range(10, 14)),
+            n_samples=8,
+            template_name="PostStack3DTime",
+            chunk_shape=(2, 2, 8),
+            shard_shape=(2, 2, 8),
+        )
+        first = np.eye(4, dtype=bool)
+        evaluations = 0
+
+        def selection() -> np.ndarray:
+            nonlocal evaluations
+            evaluations += 1
+            return first if evaluations == 1 else first[:, ::-1]
+
+        lazy = da.from_delayed(delayed(selection)(), shape=first.shape, dtype=bool)  # type: ignore[no-untyped-call]
+        control, output = tmp_path / "first.sgy", tmp_path / "lazy.sgy"
+        mdio_to_segy(spec, mdio_dir, control, selection_mask=first)
+        with patch.object(_shard_exporter, "_ShardTaskPlanner", partial(_ShardTaskPlanner, window_bytes=8)):
+            mdio_to_segy(spec, mdio_dir, output, selection_mask=lazy, client=client)
+        assert evaluations == 1
+        assert output.read_bytes() == control.read_bytes()
+
+    def test_non_default_client_computes_mask_and_blocks(self, tmp_path: Path) -> None:
+        """Both graphs use the requested client; a local export ignores the ambient client too."""
+        if distributed is None:
+            pytest.skip("requires optional 'distributed' dependency")
+
+        spec = _make_spec(_3D_FIELDS)
+        src_sgy, mdio_dir = _build_mdio(
+            tmp_path,
+            "scheduler",
+            spec,
+            header_columns=_make_3d_headers([1, 2], [10, 11]),
+            n_samples=8,
+            template_name="PostStack3DTime",
+            chunk_shape=(2, 2, 8),
+            shard_shape=None,
+        )
+        local, output = tmp_path / "local.sgy", tmp_path / "distributed.sgy"
+        mask = zarr.create_array(store={}, data=np.full((2, 2), 2, dtype=np.uint8), chunks=(1, 1))
+        with (
+            distributed.Client(  # type: ignore[no-untyped-call]
+                processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
+            ) as ambient,
+            distributed.Client(ambient.cluster, set_as_default=False) as client,  # type: ignore[no-untyped-call]
+            patch.object(ambient, "get", wraps=ambient.get) as ambient_get,
+            patch.object(client, "get", wraps=client.get) as client_get,
+        ):
+            mdio_to_segy(spec, mdio_dir, output, selection_mask=mask, client=client)
+            assert client_get.call_count == 2  # Trace mask, then serialized blocks.
+            mdio_to_segy(spec, mdio_dir, local)
+            ambient_get.assert_not_called()
+        assert output.read_bytes() == local.read_bytes() == src_sgy.read_bytes()
+
+    @pytest.mark.parametrize("visible_bytes", [0, 3600], ids=["empty", "headers-only"])
+    def test_distributed_incomplete_merge_preserves_destination(self, tmp_path: Path, visible_bytes: int) -> None:
+        """A successful worker result cannot publish an incomplete file visible to the driver."""
+        if distributed is None:
+            pytest.skip("requires optional 'distributed' dependency")
+
+        spec = _make_spec(_3D_FIELDS)
+        src_sgy, mdio_dir = _build_mdio(
+            tmp_path,
+            "distributed",
+            spec,
+            header_columns=_make_3d_headers([1, 2], [10, 11]),
+            n_samples=8,
+            template_name="PostStack3DTime",
+            chunk_shape=(2, 2, 8),
+            shard_shape=None,
+        )
+        output = tmp_path / "existing.sgy"
+        output.write_bytes(b"original")
+        before = set(tmp_path.iterdir())
+
+        def incomplete_merge(paths: list[Path]) -> Path:
+            with paths[0].open("r+b") as staged:
+                staged.truncate(visible_bytes)
+            return paths[0]
+
+        with (
+            distributed.Client(  # type: ignore[no-untyped-call]
+                processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
+            ) as client,
+            patch("mdio.converters.mdio.concat_files", incomplete_merge),
+            pytest.raises(RuntimeError, match=rf"expected {src_sgy.stat().st_size}, got {visible_bytes}\..*share"),
+        ):
+            mdio_to_segy(spec, mdio_dir, output, client=client)
+        assert output.read_bytes() == b"original"
+        assert set(tmp_path.iterdir()) == before
+
     def test_client_dispatch_defaults_to_fsspec(self, tmp_path: Path) -> None:
         """Default ``client=None`` stays on fsspec/Zarr without invoking obstore ingest or export."""
         spec = _make_spec(_3D_FIELDS)
-        with patch("mdio.segy._shard_layout.ShardLayout.from_array") as mock_layout:
+        with patch("mdio.segy._shard_layout.ShardCodecSpec.from_array") as mock_layout:
             src_sgy, mdio_dir = _build_mdio(
                 tmp_path,
                 "dispatch",
@@ -462,7 +629,7 @@ class TestShardedExportFallbacks:
     ) -> None:
         """Unsharded MDIO warns and falls back cleanly to fsspec on both ingest and export."""
         spec = _make_spec(_3D_FIELDS)
-        with caplog.at_level(logging.WARNING, logger="mdio.segy.blocked_io"):
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._obstore"):
             src_sgy, mdio_dir = _build_mdio(
                 tmp_path,
                 "unsharded",
@@ -478,7 +645,7 @@ class TestShardedExportFallbacks:
 
         caplog.clear()
         out_sgy = tmp_path / "out.sgy"
-        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
+        with caplog.at_level(logging.WARNING, logger="mdio.segy"):
             mdio_to_segy(spec, mdio_dir, out_sgy, client="obstore")
         expected_msg = "unsharded" if hasattr(os, "pwrite") else "os.pwrite"
         assert expected_msg in caplog.text

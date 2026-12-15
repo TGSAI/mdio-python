@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from mdio.segy._async import READ_CONCURRENCY
+from mdio.segy._async import bounded_reads
+from mdio.segy._obstore import get_obstore
 from mdio.segy._obstore import get_obstore_loop
-from mdio.segy._obstore import obstore
-from mdio.segy._shard_layout import _EMPTY_CHUNK_SENTINEL
+from mdio.segy._obstore import is_obstore_not_found
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -16,26 +18,35 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
+    from mdio.segy._shard_layout import ShardCodecSpec
     from mdio.segy._shard_layout import ShardLayout
 
 type EncodedBlock = list[tuple[int, memoryview]]
 type BlockSlices = tuple[slice, ...]
 
 
+def column_index_bytes(spec: ShardCodecSpec, n_samples: int) -> int:
+    """Budget all decoded indices plus the active batch of encoded index reads."""
+    count = spec.num_time_shards(n_samples)
+    return count * spec.raw_index_bytes + min(count, READ_CONCURRENCY) * spec.expected_index_size
+
+
 async def _read_index(layout: ShardLayout, path: str) -> NDArray[np.uint64] | None:
     """Fetch the trailing index. Strict missing-shard reads are delegated to Zarr at planning."""
     try:
-        response = await obstore.get_async(
-            layout.object_store, path, options={"range": {"suffix": layout.expected_index_size}}
+        response = await get_obstore().get_async(
+            layout.object_store, path, options={"range": {"suffix": layout.spec.expected_index_size}}
         )
         raw = await response.bytes_async()
-    except (FileNotFoundError, obstore.exceptions.NotFoundError):
-        return None
+    except Exception as exc:
+        if is_obstore_not_found(exc):
+            return None
+        raise
     return layout.decode_index(memoryview(raw))
 
 
 async def _column_indices(layout: ShardLayout, paths: list[str]) -> list[NDArray[np.uint64] | None]:
-    return list(await asyncio.gather(*(_read_index(layout, path) for path in paths)))
+    return await bounded_reads(_read_index(layout, path) for path in paths)
 
 
 async def _read_ranges(
@@ -46,18 +57,10 @@ async def _read_ranges(
     n_samples: int,
 ) -> EncodedBlock:
     """Pair compressed buffers with their absolute sample starts, skipping elided chunks."""
-    samples, starts, ends = [], [], []
-    for depth, (offset, size) in enumerate(entries):
-        sample = first_sample + depth * layout.chunk_shape[-1]
-        if sample >= n_samples:
-            break
-        if offset != _EMPTY_CHUNK_SENTINEL and size:
-            samples.append(sample)
-            starts.append(int(offset))
-            ends.append(int(offset) + int(size))
+    samples, starts, ends = layout.live_chunk_ranges(entries, first_sample, n_samples)
     if not starts:
         return []
-    buffers = await obstore.get_ranges_async(layout.object_store, path, starts=starts, ends=ends)
+    buffers = await get_obstore().get_ranges_async(layout.object_store, path, starts=starts, ends=ends)
     return [(sample, memoryview(buf)) for sample, buf in zip(samples, buffers, strict=True)]
 
 
@@ -68,13 +71,13 @@ async def _read_block(
     block: BlockSlices,
     n_samples: int,
 ) -> EncodedBlock:
-    local = tuple(s.start // c for s, c in zip(block, layout.chunk_shape[:-1], strict=True))
+    local = tuple(s.start // c for s, c in zip(block, layout.spec.chunk_shape[:-1], strict=True))
     reads = (
-        _read_ranges(layout, paths[i], index[local], i * layout.shard_shape[-1], n_samples)
+        _read_ranges(layout, paths[i], index[local], i * layout.spec.shard_shape[-1], n_samples)
         for i, index in enumerate(indices)
         if index is not None
     )
-    return [chunk for shard in await asyncio.gather(*reads) for chunk in shard]
+    return [chunk for shard in await bounded_reads(reads) for chunk in shard]
 
 
 def iter_shard_blocks(

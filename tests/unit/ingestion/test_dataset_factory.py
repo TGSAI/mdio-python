@@ -97,6 +97,7 @@ class TestBuildMdioDataset:
             ((4, 6), "must match the rank"),
             ((3, 6, 4), "positive integer multiple"),
             ((4, 0, 8), "greater than 0"),
+            ((4, 6, 8), "cannot use concrete extent"),
         ],
     )
     def test_rejects_invalid_shards(
@@ -105,7 +106,7 @@ class TestBuildMdioDataset:
         shard_shape: tuple[int, ...],
         match: str,
     ) -> None:
-        """Invalid shard rank, zero, and non-multiples fail before store creation."""
+        """Invalid shards fail before store creation even if model_copy bypasses schema validation."""
         schema = basic_schema.model_copy(update={"shard_shape": shard_shape})
         with pytest.raises(ValueError, match=match):
             build_mdio_dataset(schema=schema, sizes=(4, 6, 8))

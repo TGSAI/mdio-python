@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,6 @@ from segy.config import SegyFileSettings
 
 from mdio.api.io import _normalize_path
 from mdio.builder.xarray_builder import validate_zarr_v3_for_sharding
-from mdio.constants import OBSTORE_CLIENT
 from mdio.converters.exceptions import GridTraceCountError
 from mdio.core.grid import Grid
 from mdio.ingestion.dataset_factory import build_mdio_dataset
@@ -23,9 +23,10 @@ from mdio.ingestion.segy.index_strategies import IndexStrategyRegistry
 from mdio.ingestion.segy.raw_headers import build_raw_header_variables
 from mdio.ingestion.segy.reader import read_index_headers
 from mdio.ingestion.segy.serializer import extract_non_dim_coords
-from mdio.ingestion.segy.serializer import serialize_to_mdio
+from mdio.ingestion.segy.serializer import stage_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
-from mdio.segy._obstore import validate_obstore_client
+from mdio.segy import blocked_io
+from mdio.segy._obstore import resolve_obstore_client
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
@@ -104,13 +105,18 @@ def _build_grid(dimensions: list[Dimension], indexed_headers: np.ndarray, num_tr
         Built and validated ingestion grid.
 
     Raises:
+        RuntimeError: If grid construction did not produce a live mask.
         GridTraceCountError: If live trace count does not match expected trace count.
     """
     grid = Grid(dims=dimensions)
     grid_density_qc(grid, num_traces)
     grid.build_map(indexed_headers)
 
-    live_trace_count = int(np.sum(grid.live_mask))
+    mask = grid.live_mask
+    if mask is None:
+        msg = "Missing live mask after SEG-Y grid construction."
+        raise RuntimeError(msg)
+    live_trace_count = sum(int(np.count_nonzero(mask.blocks[idx])) for idx in np.ndindex(*mask.cdata_shape))
     if live_trace_count != num_traces:
         for dim_name in grid.dim_names:
             logger.warning("%s min: %s max: %s", dim_name, grid.get_min(dim_name), grid.get_max(dim_name))
@@ -122,15 +128,16 @@ def _build_grid(dimensions: list[Dimension], indexed_headers: np.ndarray, num_tr
 
 def _validate_ingest_schema(
     schema: ResolvedSchema,
-    client: Literal["obstore"] | None,
-) -> Literal["obstore"] | None:
+    *,
+    use_obstore: bool,
+) -> bool:
     """Fail fast on schema/store mismatches before scanning SEG-Y headers."""
     if schema.shard_shape is not None:
         validate_zarr_v3_for_sharding(schema.default_variable_name)
-    if client == OBSTORE_CLIENT and schema.shard_shape is None:
+    elif use_obstore:
         warn_unsharded_obstore_fallback("ingestion", "fsspec/Zarr writes")
-        return None
-    return client
+        return False
+    return use_obstore
 
 
 def segy_to_mdio(  # noqa: PLR0913
@@ -158,13 +165,14 @@ def segy_to_mdio(  # noqa: PLR0913
             inputs or outputs fall back to the standard backend with a warning.
 
     Raises:  # noqa: DOC502
+        RuntimeError: If grid construction did not produce a trace map or mask.
         FileExistsError: If output path exists and overwrite is False.
         ImportError: If ``client="obstore"`` is requested without ``obstore`` installed.
         ValueError: If ``client`` is unsupported, required fields are missing, or required
             calculated dimensions are missing.
         GridTraceCountError: If built grid live trace count does not match SEG-Y file trace count.
     """
-    validate_obstore_client(client)
+    use_obstore = resolve_obstore_client(client)
 
     validate_overrides_for_template(grid_overrides, mdio_template)
     validate_spec_in_template(segy_spec, mdio_template)
@@ -174,7 +182,7 @@ def segy_to_mdio(  # noqa: PLR0913
     # configurations fail fast before scanning SEG-Y headers.
     schema_effect = IndexStrategyRegistry().schema_effect(grid_overrides)
     schema = SchemaResolver().resolve(mdio_template, schema_effect)
-    effective_client = _validate_ingest_schema(schema, client)
+    use_obstore = _validate_ingest_schema(schema, use_obstore=use_obstore)
 
     input_path = _normalize_path(input_path)
     output_path = _resolve_output_path(output_path, overwrite)
@@ -182,9 +190,9 @@ def segy_to_mdio(  # noqa: PLR0913
     segy_file_kwargs: SegyFileArguments = {
         "url": input_path.as_posix(),
         "spec": segy_spec,
-        "settings": SegyFileSettings(storage_options=input_path.storage_options),
+        "settings": SegyFileSettings(storage_options=dict(input_path.storage_options)),
         "header_overrides": segy_header_overrides,
-        "use_obstore": effective_client == OBSTORE_CLIENT,
+        "use_obstore": use_obstore,
     }
     segy_file_info = get_segy_file_info(segy_file_kwargs)
 
@@ -217,13 +225,21 @@ def segy_to_mdio(  # noqa: PLR0913
     )
     add_grid_override_to_metadata(dataset=mdio_ds, grid_overrides=grid_overrides)
 
-    serialize_to_mdio(
+    stage_mdio(
         mdio_ds=mdio_ds,
         grid=grid,
         non_dim_coords=non_dim_coords,
-        schema=schema,
         file_info=segy_file_info,
+        output_path=output_path,
+    )
+    # Only the compressed trace map needs to survive into the bulk transfer.
+    grid_map = grid.trace_map
+    del grid, non_dim_coords, mdio_ds
+    gc.collect()
+    blocked_io.to_zarr(
         segy_file_kwargs=segy_file_kwargs,
         output_path=output_path,
-        client=effective_client,
+        grid_map=grid_map,
+        data_variable_name=schema.default_variable_name,
+        direct_shard_writes=use_obstore,
     )

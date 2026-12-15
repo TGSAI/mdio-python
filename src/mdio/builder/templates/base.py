@@ -30,6 +30,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _validate_unit(name: str, unit: object) -> None:
+    """Check units supplied by callers without static type checking."""
+    if not isinstance(unit, AllUnitModel):
+        msg = f"Unit {unit} for {name!r} is not an instance of `AllUnitModel`"
+        raise ValueError(msg)
+
+
 class AbstractDatasetTemplate(ABC):
     """Abstract base class that defines the template method for Dataset building factory.
 
@@ -53,6 +60,7 @@ class AbstractDatasetTemplate(ABC):
         self.synthesize_missing_dims: tuple[str, ...] = ()
 
         self._builder: MDIODatasetBuilder | None = None
+        self._chunk_grid: RegularChunkGrid | None = None
         self._dim_sizes: tuple[int, ...] = ()
         self._units: dict[str, AllUnitModel] = {}
         self.crs: str | None = None
@@ -136,13 +144,21 @@ class AbstractDatasetTemplate(ABC):
         """
         return self.declare_dim_coordinate_types().get(name, ScalarType.INT32)
 
+    @property
+    def _active_builder(self) -> MDIODatasetBuilder:
+        """Return the builder initialized by build_dataset before running template hooks."""
+        if self._builder is None:
+            msg = "Template hooks require an initialized dataset builder."
+            raise RuntimeError(msg)
+        return self._builder
+
     def _add_dimension_coordinate(self, name: str) -> None:
         """Add a single dimension coordinate.
 
         Args:
             name: The dimension name.
         """
-        self._builder.add_coordinate(
+        self._active_builder.add_coordinate(
             name,
             dimensions=(name,),
             data_type=self._dim_dtype(name),
@@ -153,7 +169,7 @@ class AbstractDatasetTemplate(ABC):
         self,
         name: str,
         sizes: tuple[int, ...],
-        header_dtype: StructuredType = None,
+        header_dtype: StructuredType | None = None,
     ) -> Dataset:
         """Template method that builds the dataset.
 
@@ -171,16 +187,32 @@ class AbstractDatasetTemplate(ABC):
         Returns:
             Dataset: The constructed dataset
 
-        Raises:
-            ValueError: If coordinate already exists from subclass override.
+        Raises:  # noqa: DOC502
+            ValueError: If chunk and shard shapes are incompatible or a coordinate already exists.
         """
         logger.warning(
             "AbstractDatasetTemplate.build_dataset is deprecated as of 1.2 and is planned for "
             "removal in a future release; SEG-Y ingestion builds datasets via the schema-driven factory. "
             "Use `mdio.segy_to_mdio` for ingestion."
         )
+        previous = self._dim_sizes, self._chunk_grid, self._builder
+        dataset = None
         self._dim_sizes = sizes
+        try:
+            # Preserve full-axis placeholders unless a legacy getter supplies its own shape.
+            chunk_prop = getattr(type(self), "full_chunk_shape", None)
+            base_prop = AbstractDatasetTemplate.__dict__["full_chunk_shape"]
+            default_getter = isinstance(chunk_prop, property) and chunk_prop.fget is base_prop.fget
+            chunks = self.configured_chunk_shape if default_getter else self.full_chunk_shape
+            self._chunk_grid = RegularChunkGrid.resolved(chunks, self.full_shard_shape, sizes)
+            dataset = self._build_dataset(name, header_dtype)
+        finally:
+            if dataset is None:
+                self._dim_sizes, self._chunk_grid, self._builder = previous
+        return dataset
 
+    def _build_dataset(self, name: str, header_dtype: StructuredType | None) -> Dataset:
+        """Run the template hooks with the current build's dimensions and chunk grid."""
         attributes = self._load_dataset_attributes() or {}
         attributes["defaultVariableName"] = self._default_variable_name
         self._builder = MDIODatasetBuilder(name=name, attributes=attributes, crs=self.crs)
@@ -211,10 +243,8 @@ class AbstractDatasetTemplate(ABC):
 
     def add_units(self, units: dict[str, AllUnitModel]) -> None:
         """Add an arbitrary number of units to the template, extending the existing ones."""
-        for unit in units.values():
-            if not isinstance(unit, AllUnitModel):
-                msg = f"Unit {unit} is not an instance of `AllUnitModel`"
-                raise ValueError(msg)
+        for name, unit in units.items():
+            _validate_unit(name, unit)
         self._units |= units
 
     def _validate_declared_coordinate_specs(self) -> None:
@@ -232,7 +262,7 @@ class AbstractDatasetTemplate(ABC):
             ValueError: If the declared specs do not match the built non-dimension coordinates.
         """
         dim_names = set(self._dim_names)
-        built = {coord.name: coord for coord in self._builder._coordinates if coord.name not in dim_names}
+        built = {coord.name: coord for coord in self._active_builder._coordinates if coord.name not in dim_names}
         declared = {spec.name: spec for spec in self.declare_coordinate_specs()}
 
         if set(declared) != set(built):
@@ -248,7 +278,7 @@ class AbstractDatasetTemplate(ABC):
 
         for coord_name, spec in declared.items():
             coord = built[coord_name]
-            built_dims = tuple(dim.name for dim in coord.dimensions)
+            built_dims = tuple(dim if isinstance(dim, str) else dim.name for dim in coord.dimensions)
             if built_dims != spec.dimensions:
                 msg = (
                     f"declare_coordinate_specs() for template {self.name!r} declares coordinate "
@@ -310,13 +340,25 @@ class AbstractDatasetTemplate(ABC):
         return self._physical_coord_names + self._logical_coord_names
 
     @property
-    def full_chunk_shape(self) -> tuple[int, ...]:
-        """Returns the chunk shape for the variables."""
-        # If dimension sizes are not set yet, return the stored shape as-is
-        if len(self._dim_sizes) != len(self._dim_names):
-            return self._var_chunk_shape
+    def configured_chunk_shape(self) -> tuple[int, ...]:
+        """Return the size-independent chunk configuration, preserving ``-1`` for full axes.
 
-        return resolve_chunk_shape(self._var_chunk_shape, self._dim_sizes)
+        Override this property to customize chunking for ingestion and ``build_dataset``.
+        It must not depend on the sizes of a previous build.
+        """
+        return self._var_chunk_shape
+
+    @property
+    def full_chunk_shape(self) -> tuple[int, ...]:
+        """Return the configured shape expanded against current or last successful build sizes.
+
+        Legacy overrides see the current sizes during ``build_dataset``. Ingestion reads
+        ``configured_chunk_shape`` directly and does not call this getter.
+        """
+        shape = self.configured_chunk_shape
+        if len(self._dim_sizes) != len(self._dim_names):
+            return shape
+        return resolve_chunk_shape(shape, self._dim_sizes)
 
     @full_chunk_shape.setter
     def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
@@ -389,7 +431,7 @@ class AbstractDatasetTemplate(ABC):
         Uses the class field 'builder' to add dimensions to the dataset.
         """
         for name, size in zip(self._dim_names, self._dim_sizes, strict=True):
-            self._builder.add_dimension(name, size)
+            self._active_builder.add_dimension(name, size)
 
     def _add_coordinates(self) -> None:
         """Add custom coordinates.
@@ -406,7 +448,7 @@ class AbstractDatasetTemplate(ABC):
         # so we need to handle dynamic additions gracefully
         for name in self.coordinate_names:
             try:
-                self._builder.add_coordinate(
+                self._active_builder.add_coordinate(
                     name=name,
                     dimensions=self.spatial_dimension_names,
                     data_type=ScalarType.FLOAT64,
@@ -420,7 +462,7 @@ class AbstractDatasetTemplate(ABC):
 
     def _add_trace_mask(self) -> None:
         """Add trace mask variable."""
-        self._builder.add_variable(
+        self._active_builder.add_variable(
             name="trace_mask",
             dimensions=self.spatial_dimension_names,
             data_type=ScalarType.BOOL,
@@ -430,8 +472,12 @@ class AbstractDatasetTemplate(ABC):
 
     def _add_trace_headers(self, header_dtype: StructuredType) -> None:
         """Add trace headers variable."""
-        chunk_grid = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=self.full_chunk_shape[:-1]))
-        self._builder.add_variable(
+        if self._chunk_grid is None:
+            msg = "Trace headers require a resolved chunk grid."
+            raise RuntimeError(msg)
+        spatial_chunks = self._chunk_grid.configuration.chunk_shape[:-1]
+        chunk_grid = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=spatial_chunks))
+        self._active_builder.add_variable(
             name="headers",
             dimensions=self.spatial_dimension_names,
             data_type=header_dtype,
@@ -446,13 +492,12 @@ class AbstractDatasetTemplate(ABC):
         A virtual method that can be overwritten by subclasses to add custom variables.
         Uses the class field 'builder' to add variables to the dataset.
         """
-        chunk_grid = RegularChunkGrid.resolved(self.full_chunk_shape, self.full_shard_shape, self._dim_sizes)
         unit = self.get_unit_by_key(self._default_variable_name)
-        self._builder.add_variable(
+        self._active_builder.add_variable(
             name=self.default_variable_name,
             dimensions=self._dim_names,
             data_type=ScalarType.FLOAT32,
             compressor=compressors.Blosc(cname=compressors.BloscCname.zstd),  # also default in zarr3
             coordinates=self.coordinate_names,
-            metadata=VariableMetadata(chunk_grid=chunk_grid, units_v1=unit),
+            metadata=VariableMetadata(chunk_grid=self._chunk_grid, units_v1=unit),
         )

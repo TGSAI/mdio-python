@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from array import array
 from dataclasses import dataclass
 
 import numpy as np
@@ -16,6 +15,7 @@ _MASKED_ZERO_ATOL = 1e-8
 # Walk traces in C-contiguous row slabs so each pass stays hot in CPU cache without allocating
 # a full-column masked array copy.
 _STATS_SLAB_TRACES = 128
+_COMPACT_AT = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,16 +125,33 @@ class StatsAccumulator:
         self._count = 0
         self._min: float | None = None
         self._max: float | None = None
-        self._sums = array("d")
-        self._sum_squares = array("d")
+        self._sums: list[float] = []
+        self._sum_squares: list[float] = []
 
-    def add(self, partial: ChunkStats) -> None:
-        """Fold one non-empty chunk summary into the running accumulator."""
+    def add(self, partial: ChunkStats | None) -> None:
+        """Merge a chunk or task, retaining only a bounded batch of rounding residuals."""
+        if partial is None:
+            return
         self._count += partial.count
         self._min = partial.min if self._min is None else min(self._min, partial.min)
         self._max = partial.max if self._max is None else max(self._max, partial.max)
         self._sums.extend(partial.sum_parts)
         self._sum_squares.extend(partial.sum_squares_parts)
+        for values in (self._sums, self._sum_squares):
+            if len(values) >= _COMPACT_AT:
+                values[:] = _sum_parts(values)
+
+    def summary(self) -> ChunkStats | None:
+        """Return a compact, mergeable task summary without rounding away low bits."""
+        if self._min is None or self._max is None:
+            return None
+        return ChunkStats(
+            count=self._count,
+            min=self._min,
+            max=self._max,
+            sum_parts=_sum_parts(self._sums.copy()),
+            sum_squares_parts=_sum_parts(self._sum_squares.copy()),
+        )
 
     def finalize(self) -> SummaryStatistics:
         """Produce the final :class:`SummaryStatistics` via :func:`math.fsum`."""

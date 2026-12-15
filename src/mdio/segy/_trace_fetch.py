@@ -10,21 +10,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import cast
 
 import numpy as np
 from segy.arrays import HeaderArray
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer
-    from collections.abc import Callable
     from collections.abc import Iterator
-    from collections.abc import Sequence
 
     from numpy.typing import NDArray
-    from segy import SegyFile
 
-    type _RangeBufferReader = Callable[[list[int], list[int]], Sequence[Buffer]]
+    from mdio.segy.file import SegyFileWrapper
 
 
 # One range request is at most 8 MiB of whole traces.
@@ -34,30 +29,6 @@ FETCH_REQUEST_BYTES = 8 * 1024**2
 # pipeline together inside async filesystems (e.g. s3fs) or direct range readers without extra
 # round-trip barriers.
 FETCH_BATCH_BYTES = 8 * FETCH_REQUEST_BYTES
-
-
-def _resolve_range_reader(segy_file: SegyFile) -> _RangeBufferReader:
-    """Resolve the byte-range reader for ``segy_file`` with optional direct buffer support."""
-    # Check direct/storage hooks lazily before MDIO's obstore_reader cached_property and fsspec fallback.
-    for target, attr in (
-        (segy_file, "read_range_buffers"),
-        (getattr(segy_file, "_storage", None), "read_range_buffers"),
-        (segy_file, "obstore_reader"),
-    ):
-        candidate = getattr(target, attr, None)
-        if callable(candidate):
-            return cast("_RangeBufferReader", candidate)
-
-    def _fsspec_read_ranges(starts: list[int], ends: list[int]) -> Sequence[Buffer]:
-        blobs: list[bytes] = segy_file.fs.cat_ranges(
-            [segy_file.url] * len(starts),
-            starts,
-            ends,
-            on_error="raise",
-        )
-        return blobs
-
-    return _fsspec_read_ranges
 
 
 type _TraceRun = tuple[int, int, int]  # output row, first trace on disk, trace count
@@ -78,17 +49,16 @@ def _batch_runs(runs: list[_TraceRun], itemsize: int) -> Iterator[list[_TraceRun
 
 
 def _iter_fetched_runs(
-    segy_file: SegyFile,
+    segy_file: SegyFileWrapper,
     runs: list[_TraceRun],
     itemsize: int,
 ) -> Iterator[tuple[int, int, NDArray[np.uint8]]]:
     """Fetch ``(row, first_trace, count)`` runs in byte-bounded range-read batches."""
     trace_offset = int(segy_file.spec.trace.offset or 0)
-    read_ranges = _resolve_range_reader(segy_file)
     for current_batch in _batch_runs(runs, itemsize):
         starts = [trace_offset + first_trace * itemsize for _, first_trace, _ in current_batch]
         ends = [start + count * itemsize for start, (_, _, count) in zip(starts, current_batch, strict=True)]
-        blobs = read_ranges(starts, ends)
+        blobs = segy_file.read_ranges(starts, ends)
         if len(blobs) != len(current_batch):
             msg = (
                 f"Mismatched range count from {segy_file.url}: expected {len(current_batch)} buffers, got {len(blobs)}."
@@ -127,7 +97,7 @@ def plan_trace_runs(sorted_traces: np.ndarray, max_traces: int) -> list[tuple[in
     return runs
 
 
-def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> HeaderArray:
+def fetch_trace_headers(segy_file: SegyFileWrapper, trace_range: tuple[int, int]) -> HeaderArray:
     """Stream contiguous trace ranges and decode only trace headers without decoding samples.
 
     Preserves cloud-native contiguous ~8 MiB range reads while bounding raw resident memory to
@@ -177,7 +147,7 @@ def fetch_trace_headers(segy_file: SegyFile, trace_range: tuple[int, int]) -> He
 
 
 def fetch_traces(
-    segy_file: SegyFile,
+    segy_file: SegyFileWrapper,
     trace_indexes: np.ndarray,
     *,
     keep_raw_headers: bool = False,
@@ -185,7 +155,7 @@ def fetch_traces(
     """Fetch and decode traces into one preallocated array in ascending file order.
 
     Contiguous trace indexes are coalesced into bounded byte ranges and read via
-    ``read_range_buffers`` when available, falling back to ``fs.cat_ranges`` (which executes
+    ``obstore_reader`` when enabled, falling back to ``fs.cat_ranges`` (which executes
     batches concurrently on async cloud filesystems). When the decoded dtype keeps the same
     itemsize as the raw SEG-Y trace dtype, decoding happens in place; widening transforms fall
     back to a dedicated output buffer. Raises ``OSError`` via :func:`_iter_fetched_runs` on short

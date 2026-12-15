@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -15,6 +17,7 @@ from upath import UPath
 from zarr.codecs import BloscCodec
 from zarr.codecs import BytesCodec
 from zarr.codecs import ShardingCodec
+from zarr.core.chunk_utils import ChunkTransform
 from zarr.errors import ChunkNotFoundError
 from zarr.storage import FsspecStore
 from zarr.storage import LocalStore
@@ -29,18 +32,24 @@ from mdio.core.grid import Grid
 from mdio.ingestion.dataset_factory import build_mdio_dataset
 from mdio.ingestion.schema.resolver import SchemaResolver
 from mdio.ingestion.segy.serializer import extract_non_dim_coords
-from mdio.ingestion.segy.serializer import serialize_to_mdio
+from mdio.ingestion.segy.serializer import stage_mdio
 from mdio.segy import _obstore
 from mdio.segy import _shard_layout
 from mdio.segy import _shard_writer
+from mdio.segy import _workers
 from mdio.segy import blocked_io
+from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy._pool import MAX_BLOSC_THREADS_PER_WORKER
 from mdio.segy._pool import WORKER_MEMORY_TOTAL_FRACTION
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import memory_bounded_worker_count
+from mdio.segy._shard_layout import IneligibleShardLayoutError
+from mdio.segy._shard_layout import ShardCodecSpec
+from mdio.segy._shard_layout import ShardGeometry
 from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_writer import ShardColumn
-from mdio.segy._workers import trace_worker_init
+from mdio.segy._workers import TraceWorkerConfig
+from mdio.segy._workers import build_trace_worker_state
 from mdio.segy.file import SegyFileInfo
 
 if TYPE_CHECKING:
@@ -66,6 +75,12 @@ def _make_store(store_kind: str, tmp_path: Path) -> Store:
         return FsspecStore.from_url(str(target), storage_options={"auto_mkdir": True})
     msg = f"Unknown store_kind: {store_kind}"
     raise ValueError(msg)
+
+
+def _open_layout(arr: zarr.Array) -> ShardLayout:
+    spec = ShardCodecSpec.from_array(arr)
+    assert spec is not None
+    return ShardLayout.open(arr, spec.geometry)
 
 
 class _FailingAsyncWriter:
@@ -130,8 +145,7 @@ class TestShardColumnStoreAgnostic:
             compressors=compressors,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
 
         rng = np.random.default_rng(42)
         expected = np.zeros(shape, dtype=np.float32)
@@ -184,8 +198,7 @@ class TestShardColumnStoreAgnostic:
             ),
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
         with ShardColumn(layout, (slice(0, 8), slice(0, 8)), 8) as column:
             samples = np.arange(16 * 8, dtype=np.float32).reshape((16, 8))
             live = np.nonzero(np.ones((4, 4), dtype=bool))
@@ -215,12 +228,12 @@ class TestShardColumnStoreAgnostic:
             zarr_format=3,
         )
         monkeypatch.setattr(_obstore, "_OBSTORE_AVAILABLE", False)
-        assert ShardLayout.from_array(unsharded) is None
+        assert ShardCodecSpec.from_array(unsharded) is None
         with pytest.raises(ImportError, match=r"multidimio\[sharding\]"):
-            ShardLayout.from_array(sharded)
+            ShardCodecSpec.from_array(sharded)
 
-    def test_unsupported_store_raises_type_error(self) -> None:
-        """Stores unsupported by ``obstore`` (such as Zarr's ``MemoryStore``) raise ``TypeError``."""
+    def test_unsupported_store_raises_config_error(self) -> None:
+        """Stores unsupported by ``obstore`` (such as Zarr's ``MemoryStore``) raise config error."""
         arr = zarr.create_array(
             store=ZarrMemoryStore(),
             shape=(8, 8),
@@ -229,8 +242,28 @@ class TestShardColumnStoreAgnostic:
             dtype=np.float32,
             zarr_format=3,
         )
-        with pytest.raises(TypeError, match="obstore-compatible Zarr store"):
-            ShardLayout.from_array(arr)
+        with pytest.raises(UnsupportedObstoreConfigError, match="obstore-compatible Zarr store"):
+            _obstore.classify_zarr_store(arr.store_path)
+
+    def test_non_fixed_index_size_is_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Index codecs without a positive fixed encoded size cleanly fall back."""
+        arr = zarr.create_array(
+            store=LocalStore(tmp_path / "var_idx.zarr"),
+            shape=(8, 8),
+            chunks=(4, 4),
+            shards=(8, 8),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        monkeypatch.setattr(ChunkTransform, "compute_encoded_size", lambda *_a, **_kw: 0)
+        with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
+            assert ShardCodecSpec.from_array(arr) is None
+        assert "non-fixed or invalid shard index size" in caplog.text
 
     def test_from_array_rejects_unsharded_start_indexed_fortran_and_missing_internals(
         self,
@@ -245,7 +278,7 @@ class TestShardColumnStoreAgnostic:
             dtype=np.float32,
             zarr_format=3,
         )
-        assert ShardLayout.from_array(unsharded) is None
+        assert ShardCodecSpec.from_array(unsharded) is None
 
         start_indexed = zarr.create_array(
             store=LocalStore(tmp_path / "start_idx.zarr"),
@@ -255,7 +288,7 @@ class TestShardColumnStoreAgnostic:
             serializer=ShardingCodec(chunk_shape=(4, 4), index_location="start"),
             zarr_format=3,
         )
-        assert ShardLayout.from_array(start_indexed) is None
+        assert ShardCodecSpec.from_array(start_indexed) is None
 
         fortran_order = zarr.create_array(
             store=ZarrObjectStore(ObstoreMemoryStore()),
@@ -266,7 +299,7 @@ class TestShardColumnStoreAgnostic:
             config={"order": "F"},
             zarr_format=3,
         )
-        assert ShardLayout.from_array(fortran_order) is None
+        assert ShardCodecSpec.from_array(fortran_order) is None
 
         valid_sharded = zarr.create_array(
             store=ZarrObjectStore(ObstoreMemoryStore()),
@@ -276,10 +309,10 @@ class TestShardColumnStoreAgnostic:
             dtype=np.float32,
             zarr_format=3,
         )
-        assert ShardLayout.from_array(valid_sharded) is not None
+        assert ShardCodecSpec.from_array(valid_sharded) is not None
 
         monkeypatch.setattr(_shard_layout, "_ZARR_INTERNALS_AVAILABLE", False)
-        assert ShardLayout.from_array(valid_sharded) is None
+        assert ShardCodecSpec.from_array(valid_sharded) is None
 
     def test_from_array_falls_back_on_partial_zarr_api_drift(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """API/signature drift in private Zarr helpers returns None instead of crashing."""
@@ -297,7 +330,7 @@ class TestShardColumnStoreAgnostic:
             raise AttributeError(msg)
 
         monkeypatch.setattr(_shard_layout, "evolve_codecs", _broken_evolve)
-        assert ShardLayout.from_array(valid_sharded) is None
+        assert ShardCodecSpec.from_array(valid_sharded) is None
 
     def test_read_missing_chunks_declines_read_only_but_allows_writes(
         self,
@@ -316,12 +349,22 @@ class TestShardColumnStoreAgnostic:
             zarr_format=3,
         )
         with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
-            assert ShardLayout.from_array(strict_arr, read_only=True) is None
-        assert any("read_missing_chunks" in rec.message for rec in caplog.records)
-        assert ShardLayout.from_array(strict_arr) is not None
+            assert ShardCodecSpec.from_array(strict_arr, read_only=True) is None
+        assert len(caplog.messages) == 1
+        assert "read_missing_chunks" in caplog.messages[0]
+        assert "falling back to standard Zarr reads" in caplog.messages[0]
+        assert ShardCodecSpec.from_array(strict_arr) is not None
         with pytest.raises(ChunkNotFoundError):
             _ = strict_arr[:]
-        assert ShardLayout.from_array(zarr.open_array(store, mode="r"), read_only=True) is not None
+        planned = ShardCodecSpec.from_array(zarr.open_array(store, mode="r"), read_only=True)
+        assert planned is not None
+        assert planned.metadata == strict_arr.metadata
+        caplog.clear()
+        with patch.object(_shard_layout, "open_store") as open_store:
+            with pytest.raises(IneligibleShardLayoutError, match="read_missing_chunks"):
+                ShardLayout.open(strict_arr, planned.geometry, read_only=True)
+            open_store.assert_not_called()
+        assert not caplog.messages
 
     def test_write_after_flush_or_abort_raises(self) -> None:
         """Writing to a ``ShardColumn`` after ``flush()`` or ``abort()`` raises."""
@@ -333,8 +376,7 @@ class TestShardColumnStoreAgnostic:
             dtype=np.float32,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
         live = np.nonzero(np.ones((4, 4), dtype=bool))
         samples = np.ones((16, 8), dtype=np.float32)
 
@@ -366,8 +408,7 @@ class TestShardColumnStreaming:
             compressors=None,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
         rng = np.random.default_rng(11)
         samples_a = rng.standard_normal((16, 96)).astype(np.float32)
         samples_b = rng.standard_normal((16, 96)).astype(np.float32)
@@ -380,7 +421,7 @@ class TestShardColumnStreaming:
             column.write((slice(4, 8), slice(0, 4)), live, samples_b)
             assert all(w is not None for w in column._writers)
             column.flush()
-            assert all(w is None for w in column._writers)
+            assert not column._writers
 
         assert_array_equal(arr[:4, :4, :], samples_a.reshape((4, 4, 96)))
         assert_array_equal(arr[4:8, :4, :], samples_b.reshape((4, 4, 96)))
@@ -397,8 +438,7 @@ class TestShardColumnStreaming:
             compressors=None,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
         sizes: list[int] = []
         write = _shard_writer._write_chunk_async
 
@@ -434,8 +474,7 @@ class TestShardColumnStreaming:
             compressors=None,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
 
         real_open = obstore.open_writer_async
         writers: list[_FailingAsyncWriter] = []
@@ -478,8 +517,7 @@ class TestShardColumnStreaming:
             compressors=None,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
         live = np.nonzero(np.ones((4, 4), dtype=bool))
 
         def _run_aborted_column() -> None:
@@ -509,8 +547,7 @@ class TestShardColumnStreaming:
             compressors=None,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
 
         real_open = obstore.open_writer_async
 
@@ -557,10 +594,10 @@ class TestIngestPlanning:
         )
         plan_unsharded = blocked_io._plan_ingest(unsharded, import_cpus=8)
         assert plan_unsharded.worker_chunks == (8, 8, 32)
-        assert plan_unsharded.num_blocks == 4
-        assert plan_unsharded.num_workers == 4
-        assert plan_unsharded.unit == "block"
-        assert plan_unsharded.use_obstore is False
+        assert plan_unsharded.pool.total == 4
+        assert plan_unsharded.pool.num_workers == 4
+        assert plan_unsharded.pool.unit == "block"
+        assert plan_unsharded.direct_write_layout is None
 
         sharded = zarr.create_array(
             store=ZarrObjectStore(ObstoreMemoryStore()),
@@ -570,36 +607,32 @@ class TestIngestPlanning:
             dtype=np.float32,
             zarr_format=3,
         )
-        # Default (use_obstore=False) keeps sharded writes on standard fsspec/Zarr.
+        # By default sharded writes stay on standard fsspec/Zarr.
         plan_sharded_default = blocked_io._plan_ingest(sharded, import_cpus=8)
         assert plan_sharded_default.worker_chunks == (8, 8, 32)
-        assert plan_sharded_default.num_blocks == 4
-        assert plan_sharded_default.num_workers == 4
-        assert plan_sharded_default.unit == "shard"
-        assert plan_sharded_default.use_obstore is False
+        assert plan_sharded_default.pool.total == 4
+        assert plan_sharded_default.pool.num_workers == 4
+        assert plan_sharded_default.pool.unit == "shard"
+        assert plan_sharded_default.direct_write_layout is None
 
-        plan_sharded_obstore = blocked_io._plan_ingest(sharded, import_cpus=8, use_obstore=True)
-        assert plan_sharded_obstore.unit == "shard"
-        assert plan_sharded_obstore.use_obstore is True
+        plan_sharded_obstore = blocked_io._plan_ingest(sharded, import_cpus=8, direct_shard_writes=True)
+        assert plan_sharded_obstore.pool.unit == "shard"
+        assert plan_sharded_obstore.direct_write_layout == ShardGeometry(
+            (16, 16, 32), (4, 4, 8), (8, 8, 16), np.dtype("float32")
+        )
+
+        monkeypatch.setattr(blocked_io, "virtual_memory", lambda: SimpleNamespace(total=2**31, available=2**31))
+        for array in (unsharded, sharded):
+            plan = blocked_io._plan_ingest(
+                array, import_cpus=8, grid_map_bytes=512 * 1024**2, direct_shard_writes=array is sharded
+            )
+            assert plan.pool.num_workers == 1
 
     def test_plan_ingest_obstore_warns_and_falls_back_when_ineligible(
         self,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Requesting obstore on unsharded or unsupported stores warns and falls back to fsspec."""
-        unsharded = zarr.create_array(
-            store=ZarrObjectStore(ObstoreMemoryStore()),
-            shape=(16, 16, 32),
-            chunks=(8, 8, 16),
-            dtype=np.float32,
-            zarr_format=3,
-        )
-        with caplog.at_level(logging.WARNING, logger="mdio.segy.blocked_io"):
-            plan = blocked_io._plan_ingest(unsharded, import_cpus=4, use_obstore=True)
-        assert plan.use_obstore is False
-        assert "unsharded" in caplog.text
-
-        caplog.clear()
+        """Unsupported stores warn and fall back to standard Zarr writes."""
         unsupported = zarr.create_array(
             store=ZarrMemoryStore(),
             shape=(16, 16, 32),
@@ -609,19 +642,34 @@ class TestIngestPlanning:
             zarr_format=3,
         )
         with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
-            plan_unsupported = blocked_io._plan_ingest(unsupported, import_cpus=4, use_obstore=True)
-        assert plan_unsupported.use_obstore is False
-        assert any("falling back to standard fsspec path" in rec.message for rec in caplog.records)
+            plan_unsupported = blocked_io._plan_ingest(unsupported, import_cpus=4, direct_shard_writes=True)
+        assert plan_unsupported.direct_write_layout is None
+        assert "obstore-compatible Zarr store" in caplog.text
+        assert "falling back to standard Zarr writes" in caplog.text
+
+    @staticmethod
+    def _make_spec(
+        chunks: tuple[int, ...],
+        shards: tuple[int, ...],
+        dtype: str = "float32",
+    ) -> _shard_layout.ShardCodecSpec:
+        arr = zarr.create_array(
+            store=ZarrObjectStore(ObstoreMemoryStore()),
+            shape=shards,
+            chunks=chunks,
+            shards=shards,
+            dtype=np.dtype(dtype),
+            zarr_format=3,
+        )
+        spec = ShardCodecSpec.from_array(arr)
+        assert spec is not None
+        return spec
 
     def test_bounds_workers_under_tight_memory(self) -> None:
         """High per-worker memory caps requested workers against available RAM."""
         memory = SimpleNamespace(total=4 * 1024**3, available=2 * 1024**3)
-        worker_bytes = blocked_io._direct_shard_worker_bytes(
-            worker_block=(256, 256, 1000),
-            dtype=np.dtype("float32"),
-            inner_chunks=(128, 128, 128),
-            shards=(256, 256, 256),
-        )
+        spec = self._make_spec((128, 128, 128), (256, 256, 256))
+        worker_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(256, 256, 1000))
         bounded = memory_bounded_worker_count(16, worker_bytes, memory=memory, label="sharded import")
         assert 1 <= bounded < 16
 
@@ -632,39 +680,21 @@ class TestIngestPlanning:
 
     def test_direct_shard_worker_bytes_fits_streaming_budget(self) -> None:
         """Streaming per-worker memory is bounded by part buffers and fits 16 workers on 32 GiB RAM."""
-        worker_bytes = blocked_io._direct_shard_worker_bytes(
-            worker_block=(256, 256, 3601),
-            dtype=np.dtype("float32"),
-            inner_chunks=(128, 128, 128),
-            shards=(256, 256, 256),
-        )
+        spec = self._make_spec((128, 128, 128), (256, 256, 256))
+        worker_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(256, 256, 3601))
         dense_bytes = blocked_io._dense_worker_bytes((256, 256, 3601), np.dtype("float32"))
         assert worker_bytes < dense_bytes // 3
         assert 16 * worker_bytes <= int(32 * 1024**3 * WORKER_MEMORY_TOTAL_FRACTION)
 
         # Same traces and index entries, but one writer instead of 15.
-        single_writer_bytes = blocked_io._direct_shard_worker_bytes(
-            worker_block=(256, 256, 3601),
-            dtype=np.dtype("float32"),
-            inner_chunks=(128, 128, 128),
-            shards=(256, 256, 15 * 256),
-        )
+        single_writer_spec = self._make_spec((128, 128, 128), (256, 256, 15 * 256))
+        single_writer_bytes = blocked_io._direct_shard_worker_bytes(single_writer_spec, worker_block=(256, 256, 3601))
         multipart = _shard_writer.SHARD_STREAM_BUFFER_BYTES * (1 + _shard_writer.SHARD_WRITE_CONCURRENCY)
         assert worker_bytes - single_writer_bytes >= 14 * (multipart + _shard_writer.SHARD_PAYLOAD_BYTES)
 
         # Clamping spatial inner chunks to effective worker block prevents overestimating small datasets.
-        small_bytes = blocked_io._direct_shard_worker_bytes(
-            worker_block=(8, 8, 1000),
-            dtype=np.dtype("float32"),
-            inner_chunks=(128, 128, 128),
-            shards=(256, 256, 256),
-        )
-        full_chunk_bytes = blocked_io._direct_shard_worker_bytes(
-            worker_block=(128, 128, 1000),
-            dtype=np.dtype("float32"),
-            inner_chunks=(128, 128, 128),
-            shards=(256, 256, 256),
-        )
+        small_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(8, 8, 1000))
+        full_chunk_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(128, 128, 1000))
         assert small_bytes < full_chunk_bytes
 
     def test_blosc_threads_absorb_spare_cores_when_throttled(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -684,8 +714,8 @@ class TestIngestPlanning:
             lambda: SimpleNamespace(total=256 * 1024**3, available=200 * 1024**3),
         )
         plan_small = blocked_io._plan_ingest(sharded, import_cpus=16)
-        assert plan_small.num_workers == 4
-        assert plan_small.blosc_threads == 4
+        assert plan_small.pool.num_workers == 4
+        assert plan_small.pool.blosc_threads == 4
 
         # Tight RAM -> 1 worker on 16 CPUs -> capped at 4 Blosc threads.
         monkeypatch.setattr(
@@ -694,8 +724,8 @@ class TestIngestPlanning:
             lambda: SimpleNamespace(total=512 * 1024**2, available=256 * 1024**2),
         )
         plan_tight = blocked_io._plan_ingest(sharded, import_cpus=16)
-        assert plan_tight.num_workers == 1
-        assert plan_tight.blosc_threads == MAX_BLOSC_THREADS_PER_WORKER
+        assert plan_tight.pool.num_workers == 1
+        assert plan_tight.pool.blosc_threads == MAX_BLOSC_THREADS_PER_WORKER
 
         # Unthrottled full pool -> 1 Blosc thread per worker.
         assert blosc_threads_per_worker(total_cpus=16, num_workers=16) == 1
@@ -712,10 +742,9 @@ class TestIngestPlanning:
         to_mdio(xr_ds, output_path=out, mode="w", compute=False)
 
         grp = zarr.open_group(out.as_posix(), mode="r")
-        layout = ShardLayout.from_array(grp["amplitude"])
-        assert layout is not None
-        assert layout.chunk_shape == (4, 4, 8)
-        assert layout.shard_shape == (8, 8, 16)
+        layout = _open_layout(grp.get_array("amplitude"))
+        assert layout.spec.chunk_shape == (4, 4, 8)
+        assert layout.spec.shard_shape == (8, 8, 16)
 
     def test_shard_column_rejects_misaligned_or_wrong_rank_slices(self) -> None:
         """ShardColumn validates spatial slice rank and shard-boundary alignment."""
@@ -727,8 +756,7 @@ class TestIngestPlanning:
             dtype=np.float32,
             zarr_format=3,
         )
-        layout = ShardLayout.from_array(arr)
-        assert layout is not None
+        layout = _open_layout(arr)
 
         with pytest.raises(ValueError, match="expected 2 spatial slices"):
             ShardColumn(layout, (slice(0, 8),), 16)
@@ -747,20 +775,16 @@ class TestIngestPlanning:
             zarr_format=3,
         )
         with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
-            assert ShardLayout.from_array(arr) is None
+            assert ShardCodecSpec.from_array(arr) is None
         assert any("falling back to standard Zarr writes" in rec.message for rec in caplog.records)
 
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
-            assert ShardLayout.from_array(arr, read_only=True) is None
+            assert ShardCodecSpec.from_array(arr, read_only=True) is None
         assert any("falling back to standard Zarr reads" in rec.message for rec in caplog.records)
 
-    def test_serialize_releases_parent_intermediates_before_to_zarr(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """``serialize_to_mdio`` clears ``non_dim_coords`` and ``grid.live_mask`` before ``to_zarr``."""
+    def test_staging_preserves_caller_owned_grid_and_coordinates(self, tmp_path: Path) -> None:
+        """The pipeline owns the grid and coordinates until the staged mask is written."""
         template = Seismic3DPostStackTemplate("time")
         template.full_chunk_shape = (4, 4, 8)
         schema = SchemaResolver().resolve(template)
@@ -791,39 +815,86 @@ class TestIngestPlanning:
             coordinate_scalar=1,
         )
 
-        observed: dict[str, object] = {}
-
-        def _fake_to_zarr(**kwargs: object) -> None:
-            observed["live_mask"] = grid.live_mask
-            observed["non_dim_coords_len"] = len(non_dim_coords)
-            observed["passed_dataset"] = "dataset" in kwargs
-
-        monkeypatch.setattr(blocked_io, "to_zarr", _fake_to_zarr)
-        serialize_to_mdio(
+        stage_mdio(
             mdio_ds=mdio_ds,
             grid=grid,
             non_dim_coords=non_dim_coords,
-            schema=schema,
             file_info=file_info,
-            segy_file_kwargs={},  # type: ignore[typeddict-item]
             output_path=UPath(tmp_path / "release_test.mdio"),
         )
-        assert observed == {"live_mask": None, "non_dim_coords_len": 0, "passed_dataset": False}
+        assert set(non_dim_coords) == {"cdp_x", "cdp_y"}
+        assert grid.live_mask is not None
+        staged = zarr.open_group(tmp_path / "release_test.mdio", mode="r")
+        assert_array_equal(staged.get_array("trace_mask")[:], grid.live_mask[:])
 
-    def test_trace_worker_init_fails_fast_when_obstore_array_ineligible(self, tmp_path: Path) -> None:
-        """Workers refuse silent fallback to dense Zarr writes when ``use_obstore=True`` fails."""
+    @pytest.mark.parametrize("read_only", [True, False])
+    def test_rejects_drift_in_eligible_shard_layout(self, *, read_only: bool) -> None:
+        """Both directions reject a different but still eligible array before opening the store."""
+        arr = zarr.create_array(
+            store=ZarrObjectStore(ObstoreMemoryStore()),
+            shape=(16, 32),
+            chunks=(4, 4),
+            shards=(8, 16),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        spec = ShardCodecSpec.from_array(arr, read_only=read_only)
+        assert spec is not None
+        planned = spec.geometry
+        for stale in (
+            replace(planned, shape=(32, 32)),
+            replace(planned, chunk_shape=(2, 4)),
+            replace(planned, shard_shape=(16, 16)),
+            replace(planned, dtype=np.dtype("float64")),
+        ):
+            with pytest.raises(RuntimeError, match="Shard layout changed"):
+                ShardLayout.open(arr, stale, read_only=read_only)
+
+    def test_writer_fallback_preserves_direct_reader(self, tmp_path: Path) -> None:
+        """An unsupported shard index makes only the output writer fall back to Zarr."""
+        output = UPath(tmp_path / "start-indexed.zarr")
+        group = zarr.open_group(output.path, mode="w", zarr_format=3)
+        group.create_array(
+            "amplitude",
+            shape=(4, 8),
+            chunks=(4, 8),
+            serializer=ShardingCodec(chunk_shape=(2, 4), index_location="start"),
+            compressors=None,
+            dtype=np.float32,
+        )
+        grid_map = zarr.create_array(store=None, shape=(4,), dtype=np.uint32, fill_value=np.iinfo(np.uint32).max)
+        with patch.object(_workers, "SegyFileWrapper") as reader:
+            blocked_io.to_zarr(
+                segy_file_kwargs={
+                    "url": "input.sgy",
+                    "spec": None,
+                    "settings": None,
+                    "header_overrides": None,
+                    "use_obstore": True,
+                },
+                output_path=output,
+                grid_map=grid_map,
+                data_variable_name="amplitude",
+                direct_shard_writes=True,
+            )
+        assert reader.call_args.kwargs["use_obstore"] is True
+
+    def test_trace_worker_fails_fast_when_obstore_array_ineligible(self, tmp_path: Path) -> None:
+        """A planned direct writer must not fall back silently, even with a standard reader."""
         store_dir = tmp_path / "unsharded.zarr"
         grp = zarr.open_group(store_dir, mode="w")
         grp.create_array("amplitude", shape=(4, 4, 8), chunks=(2, 2, 4), dtype=np.float32)
         grid_map = zarr.create_array(store=ZarrMemoryStore(), shape=(4, 4), chunks=(4, 4), dtype=np.uint32)
 
-        with pytest.raises(RuntimeError, match="obstore-eligible sharded Zarr v3 array"):
-            trace_worker_init(
-                segy_file_kwargs={},  # type: ignore[typeddict-item]
-                output_path=str(store_dir),
-                storage_options=None,
-                use_consolidated=False,
-                data_variable_name="amplitude",
-                grid_map=grid_map,
-                use_obstore=True,
+        with pytest.raises(IneligibleShardLayoutError, match="amplitude.*is unsharded"):
+            build_trace_worker_state(
+                TraceWorkerConfig(
+                    segy_file_kwargs={"url": "in.sgy", "spec": None, "settings": None, "header_overrides": None},
+                    output_path=str(store_dir),
+                    storage_options=None,
+                    use_consolidated=False,
+                    data_variable_name="amplitude",
+                    grid_map=grid_map,
+                    direct_write_layout=ShardGeometry((4, 4, 8), (2, 2, 4), (4, 4, 8), np.dtype("float32")),
+                )
             )

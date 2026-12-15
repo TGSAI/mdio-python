@@ -32,14 +32,14 @@ logger = logging.getLogger(__name__)
 
 def build_raw_header_variables(
     schema: ResolvedSchema,
-    sizes: tuple[int, ...] | None = None,
+    sizes: tuple[int, ...],
 ) -> list[dict[str, Any]]:
     """Return extra-variable specs for the experimental raw-headers feature.
 
     Args:
         schema: The resolved schema; its spatial dimensions and chunk shape size the
             ``raw_headers`` variable.
-        sizes: Optional actual dimension sizes used to resolve ``-1`` chunk placeholders.
+        sizes: Actual dimension sizes used to resolve ``-1`` chunk placeholders.
 
     Returns:
         A single-element list describing the ``raw_headers`` variable when the feature is
@@ -55,7 +55,7 @@ def build_raw_header_variables(
 
     logger.warning("MDIO__IMPORT__RAW_HEADERS is planned to be deprecated in release 1.3 and removed in release 1.4.")
     spatial_dim_names = tuple(dim.name for dim in schema.dimensions if dim.is_spatial)
-    resolved_chunks = resolve_chunk_shape(schema.chunk_shape, sizes) if sizes is not None else schema.chunk_shape
+    resolved_chunks = resolve_chunk_shape(schema.chunk_shape, sizes)
     chunk_metadata = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=resolved_chunks[:-1]))
     return [
         {

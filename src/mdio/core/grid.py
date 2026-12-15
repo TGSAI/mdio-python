@@ -18,7 +18,8 @@ from mdio.core.utils_write import get_constrained_chunksize
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from segy.arrays import HeaderArray
+    from typing import Any
+
     from zarr import Array as ZarrArray
 
     from mdio.core import Dimension
@@ -59,8 +60,8 @@ class Grid:
     """
 
     dims: list[Dimension]
-    map: ZarrArray | None = None
-    live_mask: ZarrArray | None = None
+    map: ZarrArray[Any] | None = None
+    live_mask: ZarrArray[Any] | None = None
 
     _TARGET_MEMORY_PER_BATCH = 1 * 1024**3  # 1GB target for batch processing
     _INTERNAL_CHUNK_SIZE_TARGET = 10 * 1024**2  # 10MB target for chunks
@@ -90,13 +91,23 @@ class Grid:
 
     def get_min(self, name: str) -> float:
         """Get minimum value of a dimension by name."""
-        return self.select_dim(name).min().item()
+        value: float = np.asarray(self.select_dim(name).min()).item()
+        return value
 
     def get_max(self, name: str) -> float:
         """Get maximum value of a dimension by name."""
-        return self.select_dim(name).max().item()
+        value: float = np.asarray(self.select_dim(name).max()).item()
+        return value
 
-    def build_map(self, index_headers: HeaderArray) -> None:
+    @property
+    def trace_map(self) -> ZarrArray[Any]:
+        """Return the trace mapping after grid construction."""
+        if self.map is None:
+            msg = "Trace mapping requires Grid.build_map() first."
+            raise RuntimeError(msg)
+        return self.map
+
+    def build_map(self, index_headers: np.ndarray) -> None:
         """Build trace mapping and live mask from header indices.
 
         Args:
@@ -117,7 +128,7 @@ class Grid:
 
         zarr_format = zarr.config.get("default_zarr_format")
 
-        common_kwargs = {"shape": live_shape, "chunks": chunks, "store": None}
+        common_kwargs: dict[str, Any] = {"shape": live_shape, "chunks": chunks, "store": None}
         if zarr_format == ZarrFormat.V2:
             common_kwargs["compressors"] = Blosc(cname="zstd")
         else:
@@ -137,14 +148,9 @@ class Grid:
         # Process headers in batches
         for start in range(0, total_live_traces, batch_size):
             end = min(start + batch_size, total_live_traces)
-            live_dim_indices = []
-
-            # Compute indices for the batch
-            for dim in self.dims[:-1]:
-                dim_hdr = index_headers[dim.name][start:end]
-                indices = np.searchsorted(dim, dim_hdr)
-                live_dim_indices.append(indices)
-            live_dim_indices = tuple(live_dim_indices)
+            live_dim_indices = tuple(
+                np.searchsorted(dim.coords, index_headers[dim.name][start:end]) for dim in self.dims[:-1]
+            )
 
             # Assign trace indices
             trace_indices = np.arange(start, end, dtype=map_dtype)

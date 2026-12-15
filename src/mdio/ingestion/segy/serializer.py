@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import logging
 from typing import TYPE_CHECKING
 
@@ -10,19 +9,16 @@ import numpy as np
 
 from mdio.api.io import to_mdio
 from mdio.builder.xarray_builder import to_xarray_dataset
+from mdio.constants import SEGY_INGEST_INCOMPLETE
 from mdio.ingestion.segy.coordinates import populate_coordinates
 from mdio.ingestion.segy.file_headers import add_segy_file_headers
-from mdio.segy import blocked_io
 
 if TYPE_CHECKING:
-    from typing import Literal
-
     from upath import UPath
 
-    from mdio.builder.schemas import Dataset
+    from mdio.builder.schemas.v1.dataset import Dataset
     from mdio.core.grid import Grid
     from mdio.ingestion.schema import ResolvedSchema
-    from mdio.segy.file import SegyFileArguments
     from mdio.segy.file import SegyFileInfo
 
 logger = logging.getLogger(__name__)
@@ -51,33 +47,21 @@ def extract_non_dim_coords(schema: ResolvedSchema, indexed_headers: np.ndarray) 
     return non_dim_coords
 
 
-def serialize_to_mdio(  # noqa: PLR0913
+def stage_mdio(
     mdio_ds: Dataset,
     grid: Grid,
     non_dim_coords: dict[str, np.ndarray],
-    schema: ResolvedSchema,
     file_info: SegyFileInfo,
-    segy_file_kwargs: SegyFileArguments,
     output_path: UPath,
-    client: Literal["obstore"] | None = None,
 ) -> None:
-    """Serialize the constructed MDIO Dataset and populate it with trace data.
-
-    This function coordinates coordinate population, trace mask writing, file headers,
-    staged to_mdio Zarr writes, and the final blocked-I/O writing.
+    """Stage the MDIO arrays, coordinates, file headers and mask before bulk trace ingestion.
 
     Args:
         mdio_ds: The constructed Dataset schema model.
-        grid: The built ingestion Grid. Note: ``grid.live_mask`` is cleared to ``None`` once
-            written to the Zarr store so host RAM is freed before spawning worker processes.
-        non_dim_coords: Non-dimension coordinate arrays extracted from trace headers. Note: the
-            mapping is cleared in place after coordinates are scattered onto the dataset.
-        schema: Resolved schema of the dataset.
+        grid: The built ingestion grid.
+        non_dim_coords: Non-dimension coordinate arrays extracted from trace headers.
         file_info: Metadata info of the SEG-Y file.
-        segy_file_kwargs: SEG-Y file arguments.
         output_path: Universal output path for writing.
-        client: Storage backend client (``None`` for fsspec/Zarr, ``"obstore"`` for experimental
-            streaming sharded writes).
     """
     # 1. Convert to xarray dataset
     xr_dataset = to_xarray_dataset(mdio_ds=mdio_ds)
@@ -86,11 +70,9 @@ def serialize_to_mdio(  # noqa: PLR0913
     xr_dataset, drop_vars_delayed = populate_coordinates(
         dataset=xr_dataset,
         grid=grid,
-        coords=non_dim_coords,
+        coords=non_dim_coords.copy(),  # Coordinate scattering consumes the mapping, not the arrays.
         spatial_coordinate_scalar=file_info.coordinate_scalar,
     )
-    # Coordinate arrays have been scattered onto xr_dataset; free the 1-D trace copies now.
-    non_dim_coords.clear()
 
     # 3. Attach SEG-Y text and binary file headers
     xr_dataset = add_segy_file_headers(xr_dataset, file_info)
@@ -99,6 +81,8 @@ def serialize_to_mdio(  # noqa: PLR0913
     xr_dataset.trace_mask.data[:] = grid.live_mask
 
     # 5. Initialize Zarr store with metadata (staged empty arrays)
+    # The live mask precedes the trace writes. Only the driver can clear this after all workers succeed.
+    xr_dataset.attrs[SEGY_INGEST_INCOMPLETE] = True
     to_mdio(xr_dataset, output_path=output_path, mode="w", compute=False)
 
     # 6. Write delayed coordinate variables and trace mask
@@ -109,17 +93,3 @@ def serialize_to_mdio(  # noqa: PLR0913
 
     meta_ds = xr_dataset[drop_vars_delayed + ["trace_mask"]]
     to_mdio(meta_ds, output_path=output_path, mode="r+", compute=True)
-
-    # Drop staged dataset and intermediates to release host RAM before spawning blocked-I/O workers.
-    del meta_ds, xr_dataset
-    grid.live_mask = None
-    gc.collect()
-
-    # 7. Write bulk trace data and structured headers via blocked-I/O workers
-    blocked_io.to_zarr(
-        segy_file_kwargs=segy_file_kwargs,
-        output_path=output_path,
-        grid_map=grid.map,
-        data_variable_name=schema.default_variable_name,
-        client=client,
-    )

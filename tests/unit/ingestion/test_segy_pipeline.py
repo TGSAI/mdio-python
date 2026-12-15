@@ -133,7 +133,7 @@ class TestBuildRawHeaderVariables:
                 DimensionSpec(name="time", is_spatial=False),
             ]
         )
-        assert build_raw_header_variables(schema) == []
+        assert build_raw_header_variables(schema, sizes=(10, 25, 32)) == []
 
     def test_resolves_minus_one_spatial_chunk_when_sizes_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Spatial ``-1`` chunk extents resolve cleanly against ``sizes`` when raw headers are enabled."""
@@ -167,7 +167,7 @@ class TestIngestSchemaValidation:
             ]
         ).model_copy(update={"shard_shape": (4, 4, 4)})
         with zarr.config.set({"default_zarr_format": 2}), pytest.raises(ValueError, match="Zarr v3 sharding"):
-            pipeline._validate_ingest_schema(schema, client=None)
+            pipeline._validate_ingest_schema(schema, use_obstore=False)
 
     def test_warns_and_downgrades_obstore_on_unsharded_schema(
         self,
@@ -180,7 +180,7 @@ class TestIngestSchemaValidation:
                 DimensionSpec(name="time", is_spatial=False),
             ]
         )
-        with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):
-            effective = pipeline._validate_ingest_schema(schema, client="obstore")
-        assert effective is None
+        with caplog.at_level("WARNING", logger="mdio.segy._obstore"):
+            effective = pipeline._validate_ingest_schema(schema, use_obstore=True)
+        assert effective is False
         assert "unsharded" in caplog.text

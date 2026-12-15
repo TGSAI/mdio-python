@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 import logging
 import multiprocessing as mp
+import pickle
 from concurrent.futures import FIRST_COMPLETED
-from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import wait as futures_wait
+from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Protocol
+from typing import cast
 
 import numcodecs.blosc
 from tqdm.auto import tqdm
 from zarr.core.config import config as zarr_config
+
+import __main__
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -93,56 +97,135 @@ def configure_worker_threading(blosc_threads: int) -> None:
     numcodecs.blosc.set_nthreads(n_blosc)
 
 
-def iter_spawn_pool[T, R](  # noqa: PLR0913
-    *,
-    num_workers: int,
-    initializer: Callable[..., None],
-    initargs: tuple[Any, ...],
-    worker: Callable[[T], R],
+class _Discard:
+    """Check picklability without retaining a serialized copy of the compressed grid."""
+
+    def write(self, data: bytes) -> int:
+        return len(data)
+
+
+def can_spawn_pool(num_workers: int, *picklable_args: object) -> bool:
+    """Return True when spawning worker processes via stdlib ``spawn`` is appropriate and safe."""
+    if num_workers <= 1:
+        return False
+    if mp.current_process().daemon:
+        logger.debug("Current process is daemonic; running tasks sequentially in-process.")
+        return False
+    main_file = getattr(__main__, "__file__", None)
+    if not main_file or str(main_file).startswith("<"):
+        logger.debug("No importable __main__ file (%r); running tasks sequentially in-process.", main_file)
+        return False
+    try:
+        pickle.Pickler(_Discard()).dump(picklable_args)
+    except (pickle.PicklingError, TypeError, AttributeError) as exc:
+        logger.warning(
+            "Worker arguments are not picklable (%s); running tasks sequentially in-process.",
+            exc,
+        )
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class PoolJob[C, S, T, R]:
+    """Configuration, per-worker state builder and task function for either execution mode."""
+
+    config: C
+    build_state: Callable[[C], S]
+    run: Callable[[S, T], R]
+
+
+@dataclass(frozen=True, slots=True)
+class PoolPlan:
+    """Concurrency, result ordering and progress display for one task stream."""
+
+    num_workers: int
+    total: int | None
+    unit: str
+    desc: str
+    ordered: bool = False
+    progress_bar: bool = True
+    blosc_threads: int | None = None
+
+
+_worker: Callable[[Any], object] | None = None
+
+
+def _init_worker[C, S, T, R](job: PoolJob[C, S, T, R], blosc_threads: int | None) -> None:
+    global _worker  # noqa: PLW0603
+    if blosc_threads is not None:
+        configure_worker_threading(blosc_threads)
+
+    # Open on the first task so initialization failures retain their original exception.
+    @cache
+    def state() -> S:
+        return job.build_state(job.config)
+
+    def run(task: T) -> R:
+        return job.run(state(), task)
+
+    _worker = run
+
+
+def _run_task(task: object) -> object:
+    if _worker is None:
+        msg = "SEG-Y worker not initialized."
+        raise RuntimeError(msg)
+    return _worker(task)
+
+
+def iter_tasks[C, S, T, R](
+    job: PoolJob[C, S, T, R],
     tasks: Iterable[T],
-    total: int,
-    unit: str,
-    desc: str,
+    plan: PoolPlan,
+    *,
+    local_state: Callable[[], S] | None = None,
 ) -> Iterator[R]:
-    """Execute ``tasks`` across spawned workers, yielding completed results and cancelling on error."""
-    # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
-    # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
-    context = mp.get_context("spawn")
-    executor = ProcessPoolExecutor(
-        max_workers=num_workers,
-        mp_context=context,
-        initializer=initializer,
-        initargs=initargs,
-    )
-    yield from iter_pool(executor, worker, tasks, num_workers=num_workers, total=total, unit=unit, desc=desc)
+    """Choose execution once before submitting work; never replay partially completed writes."""
+    with tqdm(
+        total=plan.total, unit=plan.unit, desc=plan.desc, dynamic_ncols=True, disable=not plan.progress_bar
+    ) as bar:
+        if can_spawn_pool(plan.num_workers, job):
+            executor = ProcessPoolExecutor(
+                max_workers=plan.num_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_init_worker,
+                initargs=(job, plan.blosc_threads),
+            )
+            # The initializer binds this process entrypoint to the job's concrete task/result types.
+            worker = cast("Callable[[T], R]", _run_task)
+            for result in iter_pool(executor, worker, tasks, plan):
+                bar.update()
+                yield result
+        else:
+            state = local_state() if local_state is not None else job.build_state(job.config)
+            for task in tasks:
+                result = job.run(state, task)
+                bar.update()
+                yield result
 
 
-def iter_pool[T, R](  # noqa: PLR0913
+def iter_pool[T, R](
     executor: Executor,
     worker: Callable[[T], R],
     tasks: Iterable[T],
-    *,
-    num_workers: int,
-    total: int | None,
-    unit: str,
-    desc: str,
+    plan: PoolPlan,
 ) -> Generator[R]:
     """Own a thread or process pool, bounding submissions and cancelling queued work on error."""
-    max_in_flight = num_workers * 2
-    pending: set[Future[R]] = set()
     try:
         task_iter = iter(tasks)
-        pending.update(executor.submit(worker, task) for task in itertools.islice(task_iter, max_in_flight))
-        with tqdm(total=total, unit=unit, desc=desc) as pbar:
-            while pending:
-                done, pending = futures_wait(pending, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    yield fut.result()
-                    pbar.update(1)
-                    with contextlib.suppress(StopIteration):
-                        pending.add(executor.submit(worker, next(task_iter)))
+        # Dict insertion order preserves header scan order without buffering the entire input.
+        initial = itertools.islice(task_iter, plan.num_workers * 2)
+        pending = dict.fromkeys(executor.submit(worker, task) for task in initial)
+        while pending:
+            done = (next(iter(pending)),) if plan.ordered else futures_wait(pending, return_when=FIRST_COMPLETED).done
+            for future in done:
+                del pending[future]
+                yield future.result()
+                try:
+                    task = next(task_iter)
+                except StopIteration:
+                    continue
+                pending[executor.submit(worker, task)] = None
     finally:
-        # loky and stdlib executors share Future.cancel(), but not shutdown(cancel_futures=...).
-        for future in pending:
-            future.cancel()
-        executor.shutdown(wait=True)
+        executor.shutdown(wait=True, cancel_futures=True)

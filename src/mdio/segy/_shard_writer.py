@@ -19,9 +19,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from mdio.segy._obstore import get_obstore
 from mdio.segy._obstore import get_obstore_loop
-from mdio.segy._obstore import obstore
-from mdio.segy._shard_layout import _EMPTY_CHUNK_SENTINEL
+from mdio.segy._obstore import is_obstore_not_found
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -62,16 +62,25 @@ class ShardColumn:
     transaction across keys.
     """
 
+    @staticmethod
+    def stream_buffer_bytes(n_time_shards: int) -> int:
+        """Return the streaming multipart and payload buffer footprint for ``n_time_shards`` writers."""
+        multipart = n_time_shards * SHARD_STREAM_BUFFER_BYTES * (1 + SHARD_WRITE_CONCURRENCY)
+        # One batch under construction, plus a pending batch and its possible native copy per writer.
+        payloads = (1 + 2 * n_time_shards) * SHARD_PAYLOAD_BYTES
+        return multipart + payloads
+
     def __init__(
         self,
         layout: ShardLayout,
         spatial_slices: tuple[slice, ...],
         n_samples: int,
     ) -> None:
-        if len(spatial_slices) != len(layout.shard_shape) - 1:
-            msg = f"ShardColumn expected {len(layout.shard_shape) - 1} spatial slices, got {len(spatial_slices)}."
+        shard_spatial_shape = layout.spec.shard_shape[:-1]
+        if len(spatial_slices) != len(shard_spatial_shape):
+            msg = f"ShardColumn expected {len(shard_spatial_shape)} spatial slices, got {len(spatial_slices)}."
             raise ValueError(msg)
-        for axis, (s, d) in enumerate(zip(spatial_slices, layout.shard_shape[:-1], strict=True)):
+        for axis, (s, d) in enumerate(zip(spatial_slices, shard_spatial_shape, strict=True)):
             if s.start is None or s.start < 0 or s.start % d != 0:
                 msg = (
                     f"ShardColumn spatial slice on axis {axis} ({s}) must start at a non-negative "
@@ -80,18 +89,15 @@ class ShardColumn:
                 raise ValueError(msg)
         self._layout = layout
         self._n_samples = n_samples
-        self._chunk: NDArray[Any] = np.empty(layout.chunk_shape, dtype=layout.dtype)
-        shard_spatial = tuple(s.start // d for s, d in zip(spatial_slices, layout.shard_shape[:-1], strict=True))
+        self._chunk: NDArray[Any] = np.empty(layout.spec.chunk_shape, dtype=layout.spec.dtype)
+        shard_spatial = tuple(s.start // d for s, d in zip(spatial_slices, shard_spatial_shape, strict=True))
         self._paths = layout.column_paths(shard_spatial, n_samples)
         n_time_shards = len(self._paths)
         self._writers: list[AsyncWritableFile | None] = [None] * n_time_shards
         self._offsets: list[int] = [0] * n_time_shards
-        self._indices: list[NDArray[np.uint64]] = [
-            np.full((*layout.chunks_per_shard, 2), _EMPTY_CHUNK_SENTINEL, dtype="<u8", order="C")
-            for _ in range(n_time_shards)
-        ]
+        self._indices: list[NDArray[np.uint64]] = [layout.new_index_table() for _ in range(n_time_shards)]
         self._in_flight: list[Future[None] | None] = [None] * n_time_shards
-        self._flushed = False
+        self._closed = False
 
     def __enter__(self) -> Self:
         return self
@@ -120,7 +126,7 @@ class ShardColumn:
         self._wait_slot(shard_index)
         writer = self._writers[shard_index]
         if writer is None:
-            writer = obstore.open_writer_async(
+            writer = get_obstore().open_writer_async(
                 self._layout.object_store,
                 self._paths[shard_index],
                 buffer_size=SHARD_STREAM_BUFFER_BYTES,
@@ -159,25 +165,26 @@ class ShardColumn:
         Raises:
             RuntimeError: If called after :meth:`flush` or :meth:`abort`.
         """
-        if self._flushed:
+        if self._closed:
             msg = "Cannot write to a ShardColumn after flush() or abort()."
             raise RuntimeError(msg)
 
         layout = self._layout
-        chunk_spatial = layout.chunk_shape[:-1]
-        chunk_depth = layout.chunk_shape[-1]
+        spec = layout.spec
+        chunk_spatial = spec.chunk_shape[:-1]
+        chunk_depth = spec.chunk_shape[-1]
         local = tuple(b.start // c for b, c in zip(block, chunk_spatial, strict=True))
         flat_live = np.ravel_multi_index(live, chunk_spatial)
         chunk_2d = self._chunk.reshape(-1, chunk_depth)
 
         for shard_index, index_table in enumerate(self._indices):
             payload = bytearray()
-            for depth_index in range(layout.chunks_per_shard[-1]):
-                start = shard_index * layout.shard_shape[-1] + depth_index * chunk_depth
+            for depth_index in range(spec.chunks_per_shard[-1]):
+                start = shard_index * spec.shard_shape[-1] + depth_index * chunk_depth
                 if start >= self._n_samples:
                     break
                 width = min(chunk_depth, self._n_samples - start)
-                self._chunk.fill(layout.fill_value)
+                self._chunk.fill(spec.fill_value)
                 chunk_2d[flat_live, :width] = samples[:, start : start + width]
                 encoded = layout.encode_chunk(self._chunk)
                 if encoded is None:
@@ -200,9 +207,9 @@ class ShardColumn:
             S3/GCS any multipart parts already uploaded beyond ``SHARD_STREAM_BUFFER_BYTES`` remain
             incomplete until the bucket's incomplete-multipart-upload lifecycle rule expires them.
         """
-        if self._flushed:
+        if self._closed:
             return
-        self._flushed = True
+        self._closed = True
         futures_wait([f for f in self._in_flight if f is not None])
         self._in_flight.clear()
         self._writers.clear()
@@ -210,7 +217,7 @@ class ShardColumn:
 
     def flush(self) -> None:
         """Append trailing indices to all non-empty time shards and commit them concurrently."""
-        if self._flushed:
+        if self._closed:
             return
         closing = []
         try:
@@ -231,12 +238,13 @@ class ShardColumn:
         except BaseException as exc:
             # A close can fail after publishing. Wait for its siblings before deleting any key.
             self.abort()
+            obstore_mod = get_obstore()
             for path in closing:
                 try:
-                    obstore.delete(self._layout.object_store, path)
-                except (FileNotFoundError, obstore.exceptions.NotFoundError):
-                    continue
+                    obstore_mod.delete(self._layout.object_store, path)
                 except Exception as cleanup_error:
+                    if is_obstore_not_found(cleanup_error):
+                        continue
                     exc.add_note(f"Failed to roll back shard {path!r}: {cleanup_error}")
             raise
         finally:

@@ -47,7 +47,7 @@ def validate_shape(shape: tuple[int, ...], label: str, *, expected_ndim: int | N
         raise ValueError(msg)
 
 
-def validate_shard_alignment(chunk_shape: tuple[int, ...], shard_shape: tuple[int, ...]) -> None:
+def validate_shard_alignment(chunk_shape: tuple[int, ...], shard_shape: tuple[int, ...] | None) -> None:
     """Validate that ``shard_shape`` aligns with ``chunk_shape`` on every axis.
 
     Assumes individual entries of both shapes are positive integers or ``-1`` placeholders.
@@ -56,12 +56,14 @@ def validate_shard_alignment(chunk_shape: tuple[int, ...], shard_shape: tuple[in
 
     Args:
         chunk_shape: Chunk shape along each dimension.
-        shard_shape: Shard shape along each dimension.
+        shard_shape: Shard shape along each dimension, or ``None`` when sharding is disabled.
 
     Raises:
         ValueError: If ranks disagree, a concrete shard is paired with a ``-1`` chunk, or a
             concrete shard extent is not a positive integer multiple of its chunk extent.
     """
+    if shard_shape is None:
+        return
     if len(shard_shape) != len(chunk_shape):
         msg = f"shard_shape {shard_shape} must match the rank of chunk_shape {chunk_shape}."
         raise ValueError(msg)
@@ -89,9 +91,6 @@ def _resolve_shard_shape(
     """Substitute ``-1`` shard extents with full axis sizes rounded up to whole chunk multiples."""
     if shard_shape is None or -1 not in shard_shape:
         return shard_shape
-    if len(shard_shape) != len(chunk_shape):
-        msg = f"shard_shape {shard_shape} must match the rank of chunk_shape {chunk_shape}."
-        raise ValueError(msg)
     return tuple(
         -(-size // chunk_size) * chunk_size if shard_size == -1 and chunk_size > 0 else shard_size
         for shard_size, chunk_size, size in zip(shard_shape, chunk_shape, sizes, strict=True)
@@ -119,8 +118,7 @@ class RegularChunkShape(CamelCaseStrictModel):
     @model_validator(mode="after")
     def _validate_shard_shape(self) -> RegularChunkShape:
         """Ensure optional shard_shape aligns with chunk_shape."""
-        if self.shard_shape is not None:
-            validate_shard_alignment(self.chunk_shape, self.shard_shape)
+        validate_shard_alignment(self.chunk_shape, self.shard_shape)
         return self
 
 
@@ -148,6 +146,7 @@ class RegularChunkGrid(CamelCaseStrictModel):
         sizes: tuple[int, ...],
     ) -> RegularChunkGrid:
         """Build a validated :class:`RegularChunkGrid` with ``-1`` placeholders resolved against ``sizes``."""
+        validate_shard_alignment(chunk_shape, shard_shape)
         resolved_chunks = resolve_chunk_shape(chunk_shape, sizes)
         resolved_shards = _resolve_shard_shape(shard_shape, resolved_chunks, sizes)
         return cls(configuration=RegularChunkShape(chunk_shape=resolved_chunks, shard_shape=resolved_shards))

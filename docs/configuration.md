@@ -69,6 +69,29 @@ $ export MDIO__GRID__SPARSITY_RATIO_LIMIT=15.0
 
 ## SEG-Y Processing
 
+### Local and distributed SEG-Y export
+
+`mdio_to_segy` accepts local or remote MDIO input, but the SEG-Y destination must
+be a local path. Remote destinations raise `ValueError` before the input is opened.
+The driver stages output beside the destination and checks its size against the
+SEG-Y headers and selected live traces before atomically replacing the destination.
+A failed export leaves an existing file intact.
+
+`segy_to_mdio` marks a new store as incomplete until all samples, trace headers,
+and statistics have been written. Both exporters reject an incomplete store.
+If ingestion fails, re-ingest the source before exporting.
+
+The optional `selection_mask` must match the spatial grid. Boolean `True` and
+nonzero integer values select live traces.
+
+`client=None` uses local threads even if a default Dask client is active. Passing
+a `distributed.Client` runs both mask and trace computations on that client.
+
+When passing a Dask `distributed.Client`, use a shared filesystem mounted at the
+same absolute path on the driver and every worker. They need read and write access
+to the output directory for the staged file and temporary trace blocks. Identically
+named directories on separate local disks do not work.
+
 ### Experimental sharded I/O
 
 Install `multidimio[sharding]` (also `cloud` for cloud filesystems). Set the template's
@@ -76,15 +99,19 @@ Install `multidimio[sharding]` (also `cloud` for cloud filesystems). Set the tem
 post-stack volume, `(64, 64, 64)` chunks and `(256, 256, 256)` shards store 64 chunks
 per shard. Sharding requires Zarr v3.
 
+If your template subclass overrides the `full_chunk_shape` getter, move the
+ingestion layout to `configured_chunk_shape`. Return a size-independent tuple
+with `-1` for full axes. Only the deprecated `build_dataset` method uses the
+legacy getter. Assigning `template.full_chunk_shape` still works as before.
+
 Pass `client="obstore"` to **both** `segy_to_mdio` and `mdio_to_segy` to use the
 streaming paths. Sharding alone does not select them. For cloud benchmarks, also
 set `MDIO__IMPORT__CLOUD_NATIVE=true` for batched header scans and
 `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER=1` to preserve the file headers for export.
-Guard multiprocessing import calls in scripts with `if __name__ == "__main__":`.
-Direct export uses isolated `loky` workers that do not re-run the script. Single-worker
-exports, interactive sessions and daemon workers run in-process. If a child inherits
-MDIO's obstore runtime through `fork`, MDIO warns and falls back to fsspec. Use
-`spawn` when creating your own worker processes to keep direct I/O available.
+Guard multiprocessing import and export calls in scripts with `if __name__ == "__main__":`.
+Single-worker runs, interactive sessions, and daemon workers run sequentially in-process.
+If a child inherits an initialized obstore runtime through `fork`, MDIO warns and falls back
+to fsspec. Use `spawn` when creating your own worker processes to keep direct I/O available.
 
 The direct reader reuses a store per worker. It reads exact byte ranges, bypassing
 fsspec file caching. S3 connection and read timeouts map to obstore connection and
@@ -94,7 +121,7 @@ and takes precedence. Disabled timeouts, `max_pool_connections` and GCS `cloud`
 or `cache` credentials cannot be translated faithfully and trigger a warning and
 fallback to fsspec. Check for fallback warnings when timing runs.
 
-Direct export requires a local target and POSIX `pwrite`. Windows and strict Zarr
+Direct export requires POSIX `pwrite`. Windows and strict Zarr
 missing-chunk reads (`array.read_missing_chunks=False`) use the standard exporter.
 MDIO streams selected shard masks and offsets to a bounded worker queue. The
 64 MiB mask planning window is a target, not a hard memory limit: if a whole

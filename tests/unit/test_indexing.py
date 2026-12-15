@@ -1,10 +1,47 @@
-"""Unit tests for the type converter module."""
+"""Unit tests for chunk indexing."""
+
+import tracemalloc
 
 import numpy as np
 from xarray import DataArray as xr_DataArray
 from xarray import Dataset as xr_Dataset
 
 from mdio.core.indexing import ChunkIterator
+from mdio.core.indexing import chunk_count
+
+
+def test_chunk_count() -> None:
+    """Count edge chunks and empty axes without requiring an iterable grid."""
+    assert chunk_count((5, 11, 19), (3, 4, 5)) == 24
+    assert chunk_count((0, 11), (3, 4)) == 0
+    assert chunk_count((2**32, 2**32), (1, 1)) == 2**64
+
+
+def test_chunk_iterator_empty_and_scalar() -> None:
+    """A zero-length axis yields no chunks, while a scalar yields one."""
+    assert list(ChunkIterator((0, 11), (3, 4))) == []
+    assert list(ChunkIterator((), ())) == [()]
+
+
+def test_chunk_iterator_lazy() -> None:
+    """Starting iteration must not allocate a pool of every chunk origin."""
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        chunks = ChunkIterator((250_000, 5), (1, 3), ("x", "y"))
+        first = next(chunks)
+        allocated = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+    # Even the pointers alone for a pool of 250,000 starts would exceed 1 MiB on 64-bit systems.
+    assert allocated < 1024**2
+    assert first == {"x": slice(0, 1), "y": slice(0, 3)}
+    assert next(chunks.iter_slices()) == (slice(0, 1), slice(3, 5))
+    assert next(chunks) == {"x": slice(1, 2), "y": slice(0, 3)}
 
 
 def test_chunk_iterator_returning_dict() -> None:

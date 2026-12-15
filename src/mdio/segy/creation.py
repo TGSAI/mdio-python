@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
+import secrets
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,18 +20,22 @@ from segy.standards.fields import binary
 from tqdm.auto import tqdm
 
 from mdio.api.io import open_mdio
+from mdio.constants import SEGY_INGEST_INCOMPLETE
 from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy.compat import encode_segy_revision
 from mdio.segy.text_header import sanitize_text_header
 from mdio.segy.text_header import validate_text_header
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Mapping
+    from typing import Any
 
     import xarray as xr
     from numpy.typing import NDArray
     from segy.schema import SegySpec
     from upath import UPath
+    from xarray.core.types import T_Chunks
     from zarr import Group as zarr_Group
 
 
@@ -39,30 +45,55 @@ logger = logging.getLogger(__name__)
 _LOCAL_PROTOCOLS = ("", "file", "local")
 
 
-def validate_local_output_path(output_path: UPath) -> Path | None:
+def validate_local_output_path(output_path: UPath) -> Path:
     """Resolve a local ``UPath`` to a :class:`Path` and fail fast on invalid targets.
-
-    Returns ``None`` for non-local protocols so callers can route remote targets appropriately.
 
     Args:
         output_path: Universal path pointing to a SEG-Y output target.
 
     Returns:
-        Resolved local :class:`Path`, or ``None`` if ``output_path`` is non-local.
+        Absolute local :class:`Path`.
 
     Raises:
+        ValueError: If ``output_path`` uses a non-local protocol.
         IsADirectoryError: If a local ``output_path`` points to an existing directory.
         FileNotFoundError: If a local ``output_path`` has a non-existent parent directory.
     """
     if output_path.protocol not in _LOCAL_PROTOCOLS:
-        return None
-    local_output = output_path.path if output_path.protocol in ("file", "local") else os.fspath(output_path)
-    output_file = Path(local_output)
+        msg = f"SEG-Y output must be a local path, got protocol {output_path.protocol!r}."
+        raise ValueError(msg)
+    # Workers may have different working directories. Keep the final path component unresolved for replacement.
+    output_file = Path(output_path.path).absolute()
     if output_file.is_dir():
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(output_file))
     if not output_file.parent.exists():
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(output_file.parent))
     return output_file
+
+
+@contextlib.contextmanager
+def staged_local_segy_path(output_file: Path) -> Iterator[Path]:
+    """Yield a sibling staging path and atomically replace ``output_file`` on success.
+
+    Preserves existing destination permissions when overwriting an existing file; new files use
+    the process umask.
+    """
+    existing_mode: int | None = None
+    with contextlib.suppress(FileNotFoundError):
+        existing_mode = output_file.stat().st_mode & 0o777
+    tmp_output = output_file.parent / f".{output_file.name}.{secrets.token_hex(8)}.tmp"
+    # Reserve the path exclusively before taking responsibility for cleanup.
+    mode = 0o666 if existing_mode is None else 0o600
+    fd = os.open(tmp_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.close(fd)
+        yield tmp_output
+        if existing_mode is not None:
+            tmp_output.chmod(existing_mode)
+        tmp_output.replace(output_file)
+    except BaseException:
+        tmp_output.unlink(missing_ok=True)
+        raise
 
 
 def _ensure_exportable_text_header(text_header: str) -> str:
@@ -125,8 +156,12 @@ def prepare_segy_file_headers(
         Tuple of ``(factory, binary_header, text_header_bytes, binary_header_bytes)``.
 
     Raises:
+        RuntimeError: If the SEG-Y ingestion did not finish.
         MDIOMissingVariableError: If ``segy_file_header`` is missing from ``store``.
     """
+    if SEGY_INGEST_INCOMPLETE in store.attrs:
+        msg = "SEG-Y ingestion is incomplete. Wait for ingestion to finish or re-ingest the source before exporting."
+        raise RuntimeError(msg)
     if "segy_file_header" not in store:
         msg = (
             "MDIO does not contain SEG-Y file headers to write to output. "
@@ -153,7 +188,7 @@ def mdio_spec_to_segy(
     segy_spec: SegySpec,
     input_path: UPath,
     output_path: UPath,
-    new_chunks: tuple[int, ...] | None = None,
+    new_chunks: T_Chunks = None,
 ) -> tuple[xr.Dataset, SegyFactory]:
     """Create SEG-Y file without any traces given MDIO specification.
 
@@ -202,14 +237,14 @@ class SegyPartRecord:
 
 
 def serialize_to_segy_stack(  # noqa: PLR0913
-    samples: NDArray,
-    headers: NDArray,
-    live_mask: NDArray,
+    samples: NDArray[Any],
+    headers: NDArray[Any],
+    live_mask: NDArray[np.bool_],
     record_ndim: int,
     file_root: str,
     segy_factory: SegyFactory,
-    block_info: dict | None = None,
-) -> NDArray:
+    block_info: dict[int, dict[str, Any]] | None = None,
+) -> NDArray[Any]:
     """Pre-process seismic data for SEG-Y and write partial 2D blocks.
 
     This function will take numpy arrays for trace samples, headers, and live mask.
@@ -319,12 +354,10 @@ def concat_files(paths: list[Path], progress: bool = False) -> Path:
         Path to the returned file (first one from input).
     """
     first_file = paths.pop(0)
-
-    if progress is True:
-        paths = tqdm(paths, desc="Merging lines")
+    parts = tqdm(paths, desc="Merging lines") if progress else paths
 
     with first_file.open(mode="ab+") as first_fp:
-        for next_file in paths:
+        for next_file in parts:
             with next_file.open(mode="rb") as next_fp:
                 copyfileobj(next_fp, first_fp)
 

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Any
 
 import numpy as np
 import zarr
@@ -15,77 +17,49 @@ from psutil import virtual_memory
 from zarr import open_group as zarr_open_group
 
 from mdio.api.io import _normalize_storage_options
-from mdio.constants import OBSTORE_CLIENT
+from mdio.constants import SEGY_INGEST_INCOMPLETE
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
-from mdio.segy._obstore import validate_obstore_client
-from mdio.segy._obstore import warn_unsharded_obstore_fallback
+from mdio.core.indexing import chunk_count
 from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
+from mdio.segy._pool import PoolJob
+from mdio.segy._pool import PoolPlan
 from mdio.segy._pool import blosc_threads_per_worker
-from mdio.segy._pool import iter_spawn_pool
+from mdio.segy._pool import iter_tasks
 from mdio.segy._pool import memory_bounded_worker_count
-from mdio.segy._shard_layout import ShardLayout
-from mdio.segy._shard_writer import SHARD_PAYLOAD_BYTES
-from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
-from mdio.segy._shard_writer import SHARD_WRITE_CONCURRENCY
+from mdio.segy._shard_layout import ShardCodecSpec
+from mdio.segy._shard_writer import ShardColumn
 from mdio.segy._stats import StatsAccumulator
 from mdio.segy._trace_fetch import FETCH_BATCH_BYTES
-from mdio.segy._workers import trace_worker
-from mdio.segy._workers import trace_worker_init
+from mdio.segy._workers import TraceWorkerConfig
+from mdio.segy._workers import build_trace_worker_state
+from mdio.segy._workers import run_trace_task
 from mdio.segy.creation import SegyPartRecord
 from mdio.segy.creation import concat_files
 from mdio.segy.creation import serialize_to_segy_stack
 from mdio.segy.utilities import find_trailing_ones_index
 
 if TYPE_CHECKING:
-    from typing import Literal
-
     from numpy.typing import NDArray
     from segy import SegyFactory
     from upath import UPath
     from zarr import Array as zarr_Array
+    from zarr import Group as zarr_Group
 
     from mdio.builder.schemas.v1.stats import SummaryStatistics
+    from mdio.segy._shard_layout import ShardGeometry
     from mdio.segy.file import SegyFileArguments
 
 
 @dataclass(frozen=True, slots=True)
 class _IngestPlan:
-    """Resolved worker tiling, concurrency, and per-worker Blosc threading for one ``to_zarr`` run."""
+    """Output tiling, execution policy and optional direct-write geometry for one ingestion."""
 
     worker_chunks: tuple[int, ...]
-    num_blocks: int
-    num_workers: int
-    blosc_threads: int
-    unit: Literal["block", "shard"]
-    use_obstore: bool = False
-
-
-def _direct_shard_worker_bytes(
-    worker_block: tuple[int, ...],
-    dtype: np.dtype[np.generic],
-    inner_chunks: tuple[int, ...],
-    shards: tuple[int, ...],
-) -> int:
-    """Budget multipart buffers, queued payloads, shard indices and inner-chunk processing."""
-    n_samples = int(worker_block[-1])
-    trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
-    region_traces = prod(worker_block[:-1])
-    column_traces = prod(min(c, b) for c, b in zip(inner_chunks[:-1], worker_block[:-1], strict=True))
-    chunk_bytes = prod(inner_chunks) * dtype.itemsize
-    n_time_shards = -(-n_samples // shards[-1])
-    stream_buffer_bytes = n_time_shards * SHARD_STREAM_BUFFER_BYTES * (1 + SHARD_WRITE_CONCURRENCY)
-    # One batch under construction, plus a pending batch and its possible native copy per writer.
-    payload_bytes = (1 + 2 * n_time_shards) * SHARD_PAYLOAD_BYTES
-    # Raw and encoded indices coexist at flush; each entry is a uint64 offset/length pair.
-    index_bytes = 2 * n_time_shards * 16 * prod(s // c for s, c in zip(shards, inner_chunks, strict=True))
-    header_bytes = 2 * region_traces * TRACE_HEADER_BYTES
-    read_bytes = column_traces * trace_bytes + min(column_traces * trace_bytes, FETCH_BATCH_BYTES)
-    # The reusable chunk and its encoded result can both be live while a writer is blocked.
-    writer_bytes = stream_buffer_bytes + payload_bytes + index_bytes + 2 * chunk_bytes
-    return WORKER_BASE_BYTES + writer_bytes + header_bytes + read_bytes
+    pool: PoolPlan
+    direct_write_layout: ShardGeometry | None
 
 
 def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generic]) -> int:
@@ -99,92 +73,81 @@ def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generi
     return WORKER_BASE_BYTES + region_traces * trace_bytes + fetch_window_bytes + 2 * region_data_bytes
 
 
+def _direct_shard_worker_bytes(spec: ShardCodecSpec, worker_block: tuple[int, ...]) -> int:
+    """Estimate peak resident bytes of one worker streaming a spatial shard column."""
+    n_samples = int(worker_block[-1])
+    trace_bytes = n_samples * spec.dtype.itemsize + TRACE_HEADER_BYTES
+    region_traces = prod(worker_block[:-1])
+    column_traces = prod(min(c, b) for c, b in zip(spec.chunk_shape[:-1], worker_block[:-1], strict=True))
+    chunk_bytes = prod(spec.chunk_shape) * spec.dtype.itemsize
+    n_time_shards = spec.num_time_shards(n_samples)
+    # Raw and encoded indices coexist at flush for each time shard in the column.
+    index_bytes = n_time_shards * (spec.raw_index_bytes + spec.expected_index_size)
+    header_bytes = 2 * region_traces * TRACE_HEADER_BYTES
+    read_bytes = column_traces * trace_bytes + min(column_traces * trace_bytes, FETCH_BATCH_BYTES)
+    # The reusable chunk and its encoded result can both be live while a writer is blocked.
+    writer_bytes = ShardColumn.stream_buffer_bytes(n_time_shards) + index_bytes + 2 * chunk_bytes
+    return WORKER_BASE_BYTES + writer_bytes + header_bytes + read_bytes
+
+
 def _plan_ingest(
-    data_array: zarr_Array,
+    data_array: zarr_Array[Any],
     import_cpus: int,
     *,
-    use_obstore: bool = False,
+    direct_shard_writes: bool = False,
+    grid_map_bytes: int = 0,
 ) -> _IngestPlan:
-    """Compute worker tiling and RAM-bounded concurrency from the target Zarr array.
-
-    The parent planner vets eligibility via :meth:`ShardLayout.try_from_array` when
-    ``use_obstore=True``, and spawned workers verify the same immutable store metadata with
-    :meth:`ShardLayout.from_array` (failing fast on mismatch) so worker execution matches the
-    memory budget computed here.
-    """
+    """Plan worker tiling and budget one compressed grid map per spawned worker."""
     shards = data_array.shards
     write_block = shards if shards is not None else data_array.chunks
     worker_chunks = (*write_block[:-1], data_array.shape[-1])  # un-chunk sample axis
-    num_blocks = int(ChunkIterator(shape=data_array.shape, chunks=worker_chunks).num_chunks)
+    num_blocks = chunk_count(data_array.shape, worker_chunks)
     requested_workers = min(num_blocks, import_cpus)
 
-    if shards is None:
-        if use_obstore:
-            warn_unsharded_obstore_fallback("ingestion", "fsspec/Zarr writes")
-        return _IngestPlan(
-            worker_chunks=worker_chunks,
-            num_blocks=num_blocks,
-            num_workers=requested_workers,
-            blosc_threads=blosc_threads_per_worker(import_cpus, requested_workers),
-            unit="block",
-            use_obstore=False,
-        )
-
     effective_block = tuple(min(b, s) for b, s in zip(worker_chunks, data_array.shape, strict=True))
-    shard_layout = ShardLayout.try_from_array(data_array) if use_obstore else None
-    if shard_layout is not None:
-        worker_bytes = _direct_shard_worker_bytes(
-            effective_block,
-            data_array.dtype,
-            inner_chunks=tuple(data_array.chunks),
-            shards=tuple(shards),
-        )
+    spec = ShardCodecSpec.from_array(data_array) if direct_shard_writes else None
+    if spec is not None:
+        worker_bytes = _direct_shard_worker_bytes(spec, effective_block)
     else:
         worker_bytes = _dense_worker_bytes(effective_block, data_array.dtype)
     num_workers = memory_bounded_worker_count(
         requested_workers,
-        worker_bytes,
+        worker_bytes + grid_map_bytes,
         memory=virtual_memory(),
-        label="sharded import",
+        label="SEG-Y import",
     )
-    return _IngestPlan(
-        worker_chunks=worker_chunks,
-        num_blocks=num_blocks,
+    pool = PoolPlan(
         num_workers=num_workers,
+        total=num_blocks,
+        desc="Ingesting traces",
         blosc_threads=blosc_threads_per_worker(import_cpus, num_workers),
-        unit="shard",
-        use_obstore=shard_layout is not None,
+        unit="block" if shards is None else "shard",
     )
+    return _IngestPlan(worker_chunks, pool, spec.geometry if spec is not None else None)
 
 
 def _run_ingest_pool(
     plan: _IngestPlan,
     chunk_iter: ChunkIterator,
-    initargs: tuple[object, ...],
+    config: TraceWorkerConfig,
+    zarr_group: zarr_Group,
 ) -> SummaryStatistics:
-    """Execute trace ingestion across spawned worker processes and fold summary statistics."""
+    """Execute trace ingestion across spawned workers or sequentially in-process, folding stats."""
     stats = StatsAccumulator()
-    for chunk_stats in iter_spawn_pool(
-        num_workers=plan.num_workers,
-        initializer=trace_worker_init,
-        initargs=initargs,
-        worker=trace_worker,
-        tasks=chunk_iter.iter_slices(),
-        total=plan.num_blocks,
-        unit=plan.unit,
-        desc="Ingesting traces",
-    ):
-        for chunk_stat in chunk_stats:
-            stats.add(chunk_stat)
+    job = PoolJob(config, build_trace_worker_state, run_trace_task)
+    local = partial(build_trace_worker_state, config, zarr_group=zarr_group)
+    for summary in iter_tasks(job, chunk_iter.iter_slices(), plan.pool, local_state=local):
+        stats.add(summary)
     return stats.finalize()
 
 
 def to_zarr(
     segy_file_kwargs: SegyFileArguments,
     output_path: UPath,
-    grid_map: zarr_Array,
+    grid_map: zarr_Array[Any],
     data_variable_name: str,
-    client: Literal["obstore"] | None = None,
+    *,
+    direct_shard_writes: bool = False,
 ) -> SummaryStatistics:
     """Blocked I/O from SEG-Y to a staged MDIO Zarr store.
 
@@ -193,18 +156,12 @@ def to_zarr(
         output_path: Output universal path for the output MDIO dataset.
         grid_map: Zarr array with grid map for the traces.
         data_variable_name: Name of the data variable in the dataset.
-        client: Storage backend client. ``None`` uses standard fsspec/Zarr writes; ``"obstore"``
-            opts into experimental direct streaming ``obstore`` shard writes.
+        direct_shard_writes: Request streaming writes independently of the SEG-Y reader backend.
 
     Returns:
         SummaryStatistics over finite, non-zero samples.
 
-    Raises:  # noqa: DOC502
-        ValueError: If ``client`` is not ``None`` or ``"obstore"``.
-        ImportError: If ``client="obstore"`` is requested without ``obstore`` installed.
     """
-    validate_obstore_client(client)
-
     settings = MDIOSettings()
 
     zarr_format = zarr.config.get("default_zarr_format")
@@ -218,42 +175,43 @@ def to_zarr(
         storage_options=storage_options,
         use_consolidated=use_consolidated,
     )
-    data_array = zarr_group[data_variable_name]
-    plan = _plan_ingest(data_array, settings.import_cpus, use_obstore=(client == OBSTORE_CLIENT))
+    data_array = zarr_group.get_array(data_variable_name)
+    plan = _plan_ingest(
+        data_array,
+        settings.import_cpus,
+        direct_shard_writes=direct_shard_writes,
+        grid_map_bytes=grid_map.nbytes_stored(),
+    )
     chunk_iter = ChunkIterator(shape=data_array.shape, chunks=plan.worker_chunks)
 
     # Open the SEG-Y file, Zarr output handles, and transfer the compressed grid map once per worker
     # via the initializer. The grid map stays a compressed in-memory Zarr array and is sliced lazily
     # inside each worker, so we avoid both re-pickling per block and materializing the full dense map.
-    initargs = (
-        segy_file_kwargs,
-        output_path.as_posix(),
-        storage_options,
-        use_consolidated,
-        data_variable_name,
-        grid_map,
-        plan.blosc_threads,
-        plan.use_obstore,
+    worker_config = TraceWorkerConfig(
+        segy_file_kwargs=segy_file_kwargs,
+        output_path=output_path.as_posix(),
+        storage_options=storage_options,
+        use_consolidated=use_consolidated,
+        data_variable_name=data_variable_name,
+        grid_map=grid_map,
+        direct_write_layout=plan.direct_write_layout,
     )
-    final_stats = _run_ingest_pool(plan, chunk_iter, initargs)
+    final_stats = _run_ingest_pool(plan, chunk_iter, worker_config, zarr_group)
 
-    # Update statistics using the already-open zarr group
-    # Xarray doesn't directly support incremental attribute updates when appending to an existing Zarr store.
-    # HACK: We will update the array attribute using zarr's API directly.
-    attr_json = final_stats.model_dump_json()
-    zarr_group[data_variable_name].attrs.update({"statsV1": attr_json})
-
-    if zarr.config.get("default_zarr_format") == ZarrFormat.V2:
+    # Publish completion only after all sample, header and statistics writes have succeeded.
+    data_array.attrs["statsV1"] = final_stats.model_dump_json()
+    zarr_group.attrs.pop(SEGY_INGEST_INCOMPLETE, None)
+    if use_consolidated:
         zarr.consolidate_metadata(zarr_group.store)
 
     return final_stats
 
 
 def segy_record_concat(
-    block_records: NDArray,
+    block_records: NDArray[Any],
     file_root: str,
-    block_info: dict | None = None,
-) -> NDArray:
+    block_info: dict[int, dict[str, Any]] | None = None,
+) -> NDArray[Any]:
     """Concatenate partial ordered SEG-Y blocks on disk.
 
     It will take an ND array SegyPartRecords. Goal is to preserve the global order of traces when
@@ -284,7 +242,7 @@ def segy_record_concat(
     record_shape = block_records.shape[:-1]
     records_metadata = np.zeros(shape=record_shape, dtype=object)
 
-    dest_map = {}
+    dest_map: dict[Path, list[Path]] = {}
     for rec_index in np.ndindex(record_shape):
         rec_blocks = block_records[rec_index]
 
@@ -370,7 +328,7 @@ def to_segy(
     # Append headers, and write block as stack of SEG-Ys (full sample dim).
     # Output is N-1 dimensions. We merged headers + samples to new dtype.
     meta = np.empty((1,), dtype=object)
-    block_io_records = map_blocks(
+    block_io_records: Array = map_blocks(  # type: ignore[no-untyped-call]
         serialize_to_segy_stack,
         samples,
         headers[..., None],  # pad sample dim
@@ -392,9 +350,9 @@ def to_segy(
         prefix_chunks = current_chunks[:prefix_dim]
         new_chunks = prefix_chunks + (-1,) * (len(current_chunks) - prefix_dim)
 
-        block_io_records = map_blocks(
+        block_io_records = map_blocks(  # type: ignore[no-untyped-call]
             segy_record_concat,
-            block_io_records.rechunk(new_chunks),
+            block_io_records.rechunk(new_chunks),  # type: ignore[no-untyped-call]
             file_root=file_root,
             drop_axis=-1,
             block_info=True,
