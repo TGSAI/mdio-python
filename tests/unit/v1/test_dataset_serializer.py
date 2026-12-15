@@ -354,6 +354,12 @@ def test_seismic_poststack_3d_acceptance_to_xarray_dataset(tmp_path: Path) -> No
     to_mdio(xr_ds, output_path=file_path, mode="w-", compute=False)
 
 
+def test_regular_chunk_shape_preserves_legacy_serialization() -> None:
+    """Strict readers of the original schema reject even a null shardShape."""
+    cfg = RegularChunkShape(chunk_shape=(4, 4, 8))
+    assert cfg.model_dump(mode="json") == {"chunkShape": [4, 4, 8]}
+
+
 def test_regular_chunk_shape_shard_schema_and_validation() -> None:
     """``RegularChunkShape.shard_shape`` validates multiples and aliases to ``shardShape``."""
     cfg = RegularChunkShape(chunk_shape=(4, 4, 8), shard_shape=(8, 8, 16))

@@ -108,6 +108,7 @@ class RegularChunkShape(CamelCaseStrictModel):
 
     shard_shape: tuple[PositiveInt, ...] | None = Field(
         default=None,
+        exclude_if=lambda value: value is None,
         description=(
             "Optional Zarr v3 shard (storage object) shape. When present, chunkShape becomes the "
             "inner read chunk and shardShape the storage object, packed via the sharding_indexed "

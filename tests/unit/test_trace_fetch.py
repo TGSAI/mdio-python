@@ -20,6 +20,7 @@ from mdio.segy._stats import summarize_samples
 from mdio.segy._trace_fetch import fetch_trace_headers
 from mdio.segy._trace_fetch import fetch_traces
 from mdio.segy.file import SegyFileWrapper
+from mdio.segy.parsers import parse_headers
 
 if TYPE_CHECKING:
     from collections.abc import Buffer
@@ -176,7 +177,7 @@ class TestFetchTraces:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Small non-contiguous runs within the byte budget coalesce into one ``cat_ranges`` call."""
+        """Scattered traces are read and decoded in bounded batches, not one trace at a time."""
         segy_file = _write_segy(
             tmp_path / "scattered.sgy",
             endianness=Endianness.BIG,
@@ -186,7 +187,9 @@ class TestFetchTraces:
         # 12 non-contiguous single-trace runs (>8 requests) fit well within FETCH_BATCH_BYTES.
         indices = np.arange(0, 24, 2, dtype=np.int64)
         orig_cat_ranges = segy_file.fs.cat_ranges
+        orig_apply = segy_file.accessors.trace_decode_pipeline.apply
         batch_sizes: list[int] = []
+        decode_sizes: list[int] = []
 
         def _recording_cat_ranges(
             paths: list[str], starts: list[int], ends: list[int], **kwargs: object
@@ -195,14 +198,30 @@ class TestFetchTraces:
             blobs: list[bytes] = orig_cat_ranges(paths, starts, ends, **kwargs)
             return blobs
 
+        def _recording_apply(arr: np.ndarray) -> np.ndarray:
+            decode_sizes.append(len(arr))
+            return orig_apply(arr)
+
+        monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", 5 * segy_file.spec.trace.dtype.itemsize)
         monkeypatch.setattr(segy_file.fs, "cat_ranges", _recording_cat_ranges)
+        monkeypatch.setattr(segy_file.accessors.trace_decode_pipeline, "apply", _recording_apply)
         order, traces, _ = fetch_traces(segy_file, indices)
         assert batch_sizes == [len(indices)]
+        assert decode_sizes == [5, 5, 2]
         assert_array_equal(traces["data"], segy_file.trace[indices[order].tolist()].sample)
 
 
 class TestFetchTraceHeaders:
     """``fetch_trace_headers`` handles empty ranges, bounds errors, short reads, and overrides."""
+
+    def test_scan_propagates_open_error(self, tmp_path: Path) -> None:
+        """A failed worker open must reach the caller as the original exception."""
+        with pytest.raises(FileNotFoundError, match="missing.sgy"):
+            parse_headers(
+                {"url": tmp_path / "missing.sgy", "spec": None, "settings": None, "header_overrides": None},
+                num_traces=1,
+                progress_bar=False,
+            )
 
     def test_empty_and_out_of_bounds_ranges(self, tmp_path: Path) -> None:
         """Empty trace ranges decode cleanly; invalid bounds raise IndexError."""

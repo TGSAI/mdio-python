@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import cache
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -23,6 +25,8 @@ from mdio.segy.file import SegyFileArguments
 from mdio.segy.file import SegyFileWrapper
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from zarr import Array as zarr_Array
 
     from mdio.segy._stats import ChunkStats
@@ -30,19 +34,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Per-worker handle initialized once by `header_scan_worker_init` so header scans reuse a single
-# open SEG-Y handle (and its cloud connection pool / asyncio loop) across all trace blocks.
-_header_scan_file: SegyFileWrapper | None = None
+_get_header_scan_file: Callable[[], SegyFileWrapper] | None = None
 
 
 def header_scan_worker_init(segy_file_kwargs: SegyFileArguments) -> None:
-    """Open the SEG-Y file once per header-scan worker process.
+    """Configure a lazy SEG-Y handle shared by all header scans in this process.
 
     Args:
         segy_file_kwargs: Arguments used to open the :class:`SegyFileWrapper` instance.
     """
-    global _header_scan_file  # noqa: PLW0603
-    _header_scan_file = SegyFileWrapper(**segy_file_kwargs)
+    global _get_header_scan_file  # noqa: PLW0603
+    # Open inside a task so the caller gets the original exception instead of BrokenProcessPool.
+    _get_header_scan_file = cache(partial(SegyFileWrapper, **segy_file_kwargs))
 
 
 def header_scan_worker(
@@ -52,7 +55,7 @@ def header_scan_worker(
 ) -> HeaderArray:
     """Header scan worker.
 
-    Reuses the per-process handle initialized by :func:`header_scan_worker_init` when running
+    Reuses the per-process handle configured by :func:`header_scan_worker_init` when running
     inside the header-scan pool; falls back to opening ``SegyFileWrapper`` when called directly.
 
     Args:
@@ -68,10 +71,10 @@ def header_scan_worker(
     """
     settings = MDIOSettings()
 
-    if _header_scan_file is not None:
-        segy_file = _header_scan_file
-    elif segy_file_kwargs is not None:
+    if segy_file_kwargs is not None:
         segy_file = SegyFileWrapper(**segy_file_kwargs)
+    elif _get_header_scan_file is not None:
+        segy_file = _get_header_scan_file()
     else:
         msg = "header_scan_worker requires segy_file_kwargs or prior header_scan_worker_init()."
         raise RuntimeError(msg)

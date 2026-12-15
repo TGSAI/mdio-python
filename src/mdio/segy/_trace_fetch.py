@@ -223,22 +223,20 @@ def fetch_traces(
             f"(num_traces={segy_file.num_traces}, min={int(sorted_traces[0])}, max={int(sorted_traces[-1])})."
         )
         raise IndexError(msg)
+    step = max(1, FETCH_REQUEST_BYTES // itemsize)
+    runs = [(row, int(sorted_traces[row]), count) for row, count in plan_trace_runs(sorted_traces, step)]
+    # Copy bytes directly because structured assignment skips unnamed header bytes.
     trace_bytes = traces.view(np.uint8)
-    runs = [
-        (row, int(sorted_traces[row]), count)
-        for row, count in plan_trace_runs(sorted_traces, FETCH_REQUEST_BYTES // itemsize)
-    ]
+    for row, count, raw in _iter_fetched_runs(segy_file, runs, itemsize):
+        trace_bytes[row * itemsize : (row + count) * itemsize] = raw
+    if raw_headers is not None:
+        raw_headers[:] = traces["header"].view(raw_headers.dtype)
 
+    # Adjacent output rows can be decoded together even when their file offsets are scattered.
     decoded_dtype: np.dtype[Any] = trace_dtype
     out_traces: np.ndarray | None = None
-
-    for row, count, raw in _iter_fetched_runs(segy_file, runs, itemsize):
-        rows = slice(row, row + count)
-        # Copy through a byte view: structured assignment skips unnamed header bytes, so raw
-        # headers would otherwise carry uninitialized padding.
-        trace_bytes[row * itemsize : (row + count) * itemsize] = raw
-        if raw_headers is not None:
-            raw_headers[rows] = traces[rows]["header"].view(raw_headers.dtype)
+    for row in range(0, sorted_traces.size, step):
+        rows = slice(row, row + step)
         decoded = pipeline.apply(traces[rows])
         decoded_dtype = decoded.dtype
         if decoded_dtype.itemsize != itemsize:

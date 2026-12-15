@@ -679,13 +679,32 @@ class TestExportSegySpecHeaderProjection:
             HeaderField(name="sample_interval", byte=117, format="int16"),
         ]
         bad_spec = _spec_with_trace_header_fields(projection_mdio.baseline_spec, bad_fields)
+        output_path = projection_mdio.root / "should_not_exist.sgy"
 
         with pytest.raises(ValueError, match="offset"):
             mdio_to_segy(
                 segy_spec=bad_spec,
                 input_path=projection_mdio.mdio_path,
-                output_path=projection_mdio.root / "should_not_exist.sgy",
+                output_path=output_path,
             )
+        assert not output_path.exists()
+
+    def test_failed_merge_preserves_destination(
+        self, projection_mdio: ProjectionFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A late export failure must leave the previous file intact and remove staging files."""
+        output_path = tmp_path / "existing.sgy"
+        output_path.write_bytes(b"original")
+
+        def fail_merge(paths: list[Path], *, progress: bool) -> None:  # noqa: ARG001
+            msg = "Merge failed"
+            raise OSError(msg)
+
+        monkeypatch.setattr("mdio.converters.mdio.concat_files", fail_merge)
+        with pytest.raises(OSError, match="Merge failed"):
+            mdio_to_segy(projection_mdio.baseline_spec, projection_mdio.mdio_path, output_path)
+        assert output_path.read_bytes() == b"original"
+        assert list(tmp_path.iterdir()) == [output_path]
 
 
 def _write_shuffled_masked_3d_segy(segy_path: Path, spec: SegySpec) -> NDArray[np.intp]:
