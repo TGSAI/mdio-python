@@ -326,22 +326,14 @@ class AbstractDatasetTemplate(ABC):
 
     @property
     def full_shard_shape(self) -> tuple[int, ...] | None:
-        """Returns the configured shard shape (may contain ``-1``), or ``None`` when disabled."""
+        """Returns the shard shape for the variables, or None when disabled."""
         return self._var_shard_shape
 
     @full_shard_shape.setter
     def full_shard_shape(self, shape: tuple[int, ...] | None) -> None:
-        """Sets the shard shape for the variables (``None`` disables sharding).
-
-        The shard is the Zarr v3 storage-object/write unit; it must have the same rank as the
-        chunk shape and every entry must be a positive integer or ``-1`` (full dimension rounded
-        up to a whole chunk multiple). The multiple-of-chunk-shape constraint is enforced
-        downstream at schema/build time once ``-1`` placeholders are resolved against real sizes.
-        """
-        if shape is None:
-            self._var_shard_shape = None
-            return
-        validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names))
+        """Sets the shard shape for the variables."""
+        if shape is not None:
+            validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names))
         self._var_shard_shape = shape
 
     @property
