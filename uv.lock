@@ -1841,6 +1841,18 @@ wheels = [
 ]
 
 [[package]]
+name = "loky"
+version = "3.7.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cloudpickle" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/46/dd/c8c848bf610d7449c23e487f5992aed3c053eab748a5d8dfe1c7a413d7a7/loky-3.7.0.tar.gz", hash = "sha256:80928106fe18b5300c6f1b3a871d71e68a81dc9b2fe5c8ee4afe93bb9ba6424d", size = 120523, upload-time = "2026-09-29T10:49:12.131Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5f/16/8affc9cd2226900f57c5626ae77fa17e349688610c18d8ec3d43f66f85db/loky-3.7.0-py3-none-any.whl", hash = "sha256:f8088c01e58a5bce4389dfc8d9affbe2480bef03863e0bc0d1aa08674e8a2974", size = 67734, upload-time = "2026-09-29T10:49:10.726Z" },
+]
+
+[[package]]
 name = "markdown-it-py"
 version = "4.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2207,6 +2219,7 @@ lossy = [
     { name = "zfpy" },
 ]
 sharding = [
+    { name = "loky" },
     { name = "obstore" },
 ]
 
@@ -2248,6 +2261,7 @@ requires-dist = [
     { name = "distributed", marker = "extra == 'distributed'", specifier = ">=2026.7.0" },
     { name = "fsspec", specifier = ">=2026.9.0" },
     { name = "gcsfs", marker = "extra == 'cloud'", specifier = ">=2026.8.1" },
+    { name = "loky", marker = "extra == 'sharding'", specifier = ">=3.5" },
     { name = "obstore", marker = "extra == 'sharding'", specifier = ">=0.12.0" },
     { name = "pint", specifier = ">=0.25.3" },
     { name = "psutil", specifier = ">=7.2.2" },

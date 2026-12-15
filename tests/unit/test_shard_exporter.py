@@ -23,9 +23,10 @@ from mdio import segy_to_mdio
 from mdio.builder.template_registry import TemplateRegistry
 from mdio.converters.type_converter import to_numpy_dtype
 from mdio.exceptions import MDIOMissingVariableError
+from mdio.segy import _obstore
 from mdio.segy import _shard_exporter
 from mdio.segy import _shard_layout
-from mdio.segy._export_plan import _plan_live_mask_and_tasks
+from mdio.segy._export_plan import _ShardTaskPlanner
 from mdio.segy._shard_exporter import _plan_export
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy._shard_layout import ShardLayout
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from segy.schema import SegySpec
+
+    from mdio.segy._shard_reader import EncodedBlock
 
 _REQUIRES_OBSTORE = pytest.mark.skipif(find_spec("obstore") is None, reason="requires optional 'obstore' dependency")
 _REQUIRES_PWRITE = pytest.mark.skipif(
@@ -81,10 +84,11 @@ class TestExportPlanning:
     """Unit tests for N-D offset planning and RAM-bounded worker sizing."""
 
     def test_plan_live_mask_and_tasks_offsets(self) -> None:
-        """_plan_live_mask_and_tasks computes exact C-order shard row offsets and totals."""
+        """The planner computes exact C-order shard row offsets and totals."""
         mask = np.array([[1, 0, 1, 1, 0, 1], [0, 0, 0, 0, 0, 0], [1, 1, 0, 0, 1, 0]], dtype=bool)
-        tasks, total = _plan_live_mask_and_tasks(mask, None, (2, 4))
-        assert total == 7
+        planner = _ShardTaskPlanner(mask, None, (2, 4))
+        tasks = list(planner)
+        assert planner.total_live_traces == 7
         by_coord = {t.shard_spatial: t for t in tasks}
         assert set(by_coord) == {(0, 0), (0, 1), (1, 0), (1, 1)}
         assert by_coord[(0, 0)].shard_row_start.tolist() == [0, 4]
@@ -94,9 +98,11 @@ class TestExportPlanning:
         for task in tasks:
             assert np.array_equal(task.unpack_mask(), mask[task.spatial_slices])
 
-        assert _plan_live_mask_and_tasks(mask, np.zeros_like(mask), (2, 4)) == ([], 0)
+        empty = _ShardTaskPlanner(mask, np.zeros_like(mask), (2, 4))
+        assert list(empty) == []
+        assert empty.total_live_traces == 0
         with pytest.raises(ValueError, match="Selection mask and trace mask shapes do not match"):
-            _plan_live_mask_and_tasks(mask, np.ones((2, 2), dtype=bool), (2, 4))
+            list(_ShardTaskPlanner(mask, np.ones((2, 2), dtype=bool), (2, 4)))
 
     @pytest.mark.parametrize(
         ("shape", "shard_shape", "window_bytes"),
@@ -123,10 +129,9 @@ class TestExportPlanning:
         rank_grid = (np.cumsum(mask.ravel(), dtype=np.int64) - 1).reshape(shape)
 
         for wb in (64 * 1024**2, window_bytes):
-            tasks, total = _plan_live_mask_and_tasks(mask, None, shard_shape, window_bytes=wb)
-            assert total == expected_total
+            planner = _ShardTaskPlanner(mask, None, shard_shape, window_bytes=wb)
             visited = np.zeros(shape, dtype=bool)
-            for task in tasks:
+            for task in planner:
                 sub_mask = mask[task.spatial_slices]
                 assert np.any(sub_mask)
                 assert not np.any(visited[task.spatial_slices])
@@ -142,6 +147,7 @@ class TestExportPlanning:
                             for s, idx in zip(task.spatial_slices, (*outer_idx, int(last_local)), strict=True)
                         )
                         assert base + offset_in_row == int(rank_grid[global_coord])
+            assert planner.total_live_traces == expected_total
             assert np.all(visited[mask])
 
     @_REQUIRES_OBSTORE
@@ -159,10 +165,13 @@ class TestExportPlanning:
         assert layout is not None
 
         fake_mem = SimpleNamespace(total=2 * 1024**3, available=2 * 1024**3)
+        planner = _ShardTaskPlanner(np.ones((8, 8), dtype=bool), None, (1, 1))
         with patch.object(_shard_exporter, "virtual_memory", return_value=fake_mem):
-            plan = _plan_export(layout, n_samples=2000, num_tasks=64, export_cpus=32)
+            plan, tasks = _plan_export(layout, n_samples=2000, tasks=planner, export_cpus=32)
         assert 1 <= plan.num_workers < 32
         assert plan.blosc_threads >= 1
+        assert plan.num_tasks is None
+        assert [task.shard_spatial for task in tasks] == list(np.ndindex(8, 8))
 
 
 class TestShardedExportValidationAndGates:
@@ -246,6 +255,10 @@ class TestShardedExportValidationAndGates:
         spec = _make_3d_spec()
         mdio_dir = _make_minimal_sharded_mdio(tmp_path / "gates.mdio", spec)
 
+        with patch.object(_obstore, "_OBSTORE_PID", -1):
+            assert not try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "fork.sgy")
+        assert "after fork" in caplog.text
+
         with (
             patch.object(_shard_layout, "_ZARR_INTERNALS_AVAILABLE", False),
             caplog.at_level(logging.WARNING, logger="mdio.segy"),
@@ -274,6 +287,10 @@ class TestShardedExportValidationAndGates:
         with pytest.raises(ValueError, match="Live mask is empty"):
             try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "e.sgy", np.zeros((4, 4), dtype=bool))
 
+        zarr.open_group(mdio_dir, mode="r+").get_array("trace_mask").resize((4, 3))
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "inconsistent.sgy")
+
         del zarr.open_group(mdio_dir, mode="r+")["segy_file_header"]
         with pytest.raises(MDIOMissingVariableError):
             try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "nohdr.sgy")
@@ -294,3 +311,27 @@ class TestShardedExportValidationAndGates:
 
         assert not failed_out.exists()
         assert list(tmp_path.glob(".failed_out.sgy.*.tmp")) == []
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_incomplete_or_reordered_writes_preserve_output(self, tmp_path: Path) -> None:
+        """Reject incorrect offsets and short output even when the source reports all traces live."""
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "bad_blocks.mdio", spec)
+        output = tmp_path / "existing.sgy"
+        output.write_bytes(b"original")
+        wrong_block = (slice(0, 2), slice(2, 4))
+        empty: EncodedBlock = []
+        blocks = ((block, empty) for block in [wrong_block])
+        with (
+            patch.object(_shard_exporter, "iter_shard_blocks", return_value=blocks),
+            pytest.raises(RuntimeError, match="Out-of-order"),
+        ):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), output)
+        with (
+            patch.object(_shard_exporter, "_pwrite_all"),
+            pytest.raises(RuntimeError, match="byte count"),
+        ):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), output)
+        assert output.read_bytes() == b"original"
+        assert not list(tmp_path.glob(".existing.sgy.*.tmp"))

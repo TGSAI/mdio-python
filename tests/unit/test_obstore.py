@@ -9,7 +9,16 @@ import pytest
 
 from mdio.segy import _obstore
 
-pytest.importorskip("obstore")
+obstore_store = pytest.importorskip("obstore.store")
+
+
+def test_forked_child_declines_inherited_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid both the parent's asyncio loop and obstore's inherited native runtime."""
+    monkeypatch.setattr(_obstore, "_OBSTORE_PID", -1)
+    monkeypatch.setattr(_obstore, "_obstore_loop", Mock())
+    with pytest.raises(RuntimeError, match="after fork"):
+        _obstore.get_obstore_loop()
+    assert _obstore.open_range_reader(Mock(), "bucket/input.sgy") is None
 
 
 @pytest.mark.parametrize(
@@ -78,7 +87,7 @@ def test_cloud_store_options(
 ) -> None:
     """Use canonical protocols, escape path characters and retain supported options."""
     fs = Mock(protocol=protocol, storage_options=options)
-    with patch.object(_obstore.obstore_store, "from_url") as open_store:
+    with patch.object(obstore_store, "from_url") as open_store:
         _obstore._store_for_path(fs, "/bucket/survey#1?.mdio", mkdir=False)
     open_store.assert_called_once_with(f"{scheme}://bucket/survey%231%3F.mdio", **expected)
 
@@ -88,13 +97,15 @@ def test_s3_range_reader_options() -> None:
     options = {
         "default_block_size": 5 * 1024**2,
         "default_cache_type": "none",
+        "default_fill_cache": False,
+        "profile": None,
         "config_kwargs": {
             "retries": {"mode": "adaptive", "max_attempts": 12},
             "connect_timeout": 5,
             "read_timeout": 30,
         },
     }
-    with patch.object(_obstore.obstore_store, "from_url") as open_store:
+    with patch.object(obstore_store, "from_url") as open_store:
         reader = _obstore.open_range_reader(Mock(protocol="s3", storage_options=options), "bucket/input/file.sgy")
     assert reader is not None
     open_store.assert_called_once_with(
@@ -105,13 +116,37 @@ def test_s3_range_reader_options() -> None:
 
 
 @pytest.mark.parametrize(
+    ("retries", "expected"),
+    [({"max_attempts": 0}, 0), ({"max_attempts": 1}, 1), ({"total_max_attempts": 1, "max_attempts": 4}, 0)],
+)
+def test_s3_retry_budget(retries: dict[str, int], expected: int) -> None:
+    """Exercise the real obstore constructor without making a network request."""
+    options = {"config_kwargs": {"retries": retries}}
+    config = _obstore._store_options("s3", options)
+    assert config["retry_config"] == {"max_retries": expected}
+    obstore_store.from_url("s3://bucket", **config)
+
+
+def test_missing_storage_options_fall_back(caplog: pytest.LogCaptureFixture) -> None:
+    """A wrapped filesystem with unknown settings must not silently use default credentials."""
+    fs = Mock(spec=["protocol"], protocol="s3")
+    assert _obstore.open_range_reader(fs, "bucket/input.sgy") is None
+    assert "Cannot determine storage options" in caplog.text
+
+
+@pytest.mark.parametrize(
     ("protocol", "options", "reason"),
     [
         ("s3", {"profile": "custom"}, "profile"),
         ("s3", {"s3_additional_kwargs": {"ACL": "private"}}, "ACL"),
         ("s3", {"config_kwargs": {"max_pool_connections": 50}}, "max_pool_connections"),
+        ("s3", {"config_kwargs": {"read_timeout": None}}, "read_timeout"),
+        ("s3", {"config_kwargs": {"connect_timeout": None}}, "connect_timeout"),
+        ("s3", {"config_kwargs": {"retries": {"total_max_attempts": 0}}}, "retries"),
         ("s3", {"client_kwargs": {"proxies": {}}}, "proxies"),
         ("gs", {"requester_pays": True}, "requester_pays"),
+        ("gs", {"token": "cloud"}, "GCS token"),
+        ("gs", {"token": "cache"}, "GCS token"),
         ("az", {"connection_string": "custom"}, "connection_string"),
         ("memory", {}, "MemoryFileSystem"),
         ("unsupported", {}, "protocol"),

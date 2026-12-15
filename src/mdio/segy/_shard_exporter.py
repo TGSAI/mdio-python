@@ -6,7 +6,7 @@ Mirrors the direct streaming ingestion path in :mod:`mdio.segy._shard_writer`:
   reads trailing shard indices and coalesced inner-chunk byte ranges concurrently through Rust
   ``obstore`` (S3, GCS, Azure, local, memory).
 - Streams one inner-chunk spatial block at a time with one-block async prefetch.
-- Pre-computes exact C-order trace offsets from ``trace_mask`` and writes serialized SEG-Y trace
+- Streams exact C-order trace offsets from ``trace_mask`` and writes serialized SEG-Y trace
   bytes directly to their final offsets in ``output_path`` via ``os.pwrite``, eliminating temporary
   block files and the serial ``concat_files`` merge pass.
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import itertools
 import logging
 import math
 import multiprocessing as mp
@@ -25,7 +26,6 @@ import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -39,14 +39,14 @@ import __main__
 from mdio.api.io import _normalize_storage_options
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
-from mdio.segy._export_plan import _plan_live_mask_and_tasks
+from mdio.segy._export_plan import _ShardTaskPlanner
+from mdio.segy._obstore import require_obstore
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import configure_worker_threading
 from mdio.segy._pool import iter_pool
-from mdio.segy._pool import iter_spawn_pool
 from mdio.segy._pool import memory_bounded_worker_count
 from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_reader import iter_shard_blocks
@@ -55,8 +55,15 @@ from mdio.segy.creation import prepare_segy_file_headers
 from mdio.segy.utilities import project_headers_array
 from mdio.segy.utilities import resolve_projected_header_dtype
 
+try:
+    from loky import ProcessPoolExecutor  # type: ignore[import-untyped]
+except ImportError:
+    ProcessPoolExecutor = None
+
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
+    from pathlib import Path
 
     from numpy.typing import NDArray
     from segy.factory import SegyFactory
@@ -112,7 +119,7 @@ def _has_unsupported_cf_coding(data_array: zarr_Array[Any]) -> bool:
 class _ExportPlan:
     """Resolved worker concurrency and Blosc threading for one sharded export."""
 
-    num_tasks: int
+    num_tasks: int | None
     num_workers: int
     blosc_threads: int
 
@@ -165,36 +172,47 @@ def _export_worker_bytes(
     shard_traces = math.prod(eff_shard)
     block_traces = math.prod(eff_chunk)
     header_region_bytes = 2 * shard_traces * TRACE_HEADER_BYTES
-    # Double-buffered inner spatial block (current decode + prefetched ranges + SEG-Y serialization).
-    block_pipeline_bytes = 3 * block_traces * trace_bytes
+    # Edge chunks still decode at the full, padded Zarr shape. Budget both sets of
+    # encoded ranges at raw size alongside the trace buffer and one decoded chunk.
+    chunk_bytes = math.prod(layout.chunk_shape) * layout.dtype.itemsize
+    chunks_per_trace = -(-n_samples // layout.chunk_shape[-1])
+    block_pipeline_bytes = (2 * chunks_per_trace + 1) * chunk_bytes + block_traces * trace_bytes
     return WORKER_BASE_BYTES + header_region_bytes + block_pipeline_bytes
 
 
 def _plan_export(  # noqa: PLR0913
     layout: ShardLayout,
     n_samples: int,
-    num_tasks: int,
+    tasks: Iterable[_ShardExportTask],
     export_cpus: int,
     *,
     spatial_shape: tuple[int, ...] | None = None,
     trace_byte_size: int | None = None,
-) -> _ExportPlan:
-    """Compute RAM-bounded worker process count and Blosc thread budget."""
-    requested_workers = max(1, min(num_tasks, export_cpus))
+) -> tuple[_ExportPlan, Iterator[_ShardExportTask]]:
+    """Size the pool and look ahead at most one task beyond its RAM-bounded capacity."""
+    remaining = iter(tasks)
+    first = next(remaining, None)
+    if first is None:
+        msg = "No traces will be written out. Live mask is empty."
+        raise ValueError(msg)
     worker_bytes = _export_worker_bytes(
         layout,
         n_samples,
         spatial_shape=spatial_shape,
         trace_byte_size=trace_byte_size,
     )
-    num_workers = memory_bounded_worker_count(
-        requested_workers,
+    capacity = memory_bounded_worker_count(
+        export_cpus,
         worker_bytes,
         memory=virtual_memory(),
         label="sharded export",
     )
+    initial = [first, *itertools.islice(remaining, capacity)]
+    num_tasks = len(initial) if len(initial) <= capacity else None
+    num_workers = min(len(initial), capacity)
     blosc_threads = blosc_threads_per_worker(export_cpus, num_workers)
-    return _ExportPlan(num_tasks=num_tasks, num_workers=num_workers, blosc_threads=blosc_threads)
+    plan = _ExportPlan(num_tasks=num_tasks, num_workers=num_workers, blosc_threads=blosc_threads)
+    return plan, itertools.chain(initial, remaining)
 
 
 def _pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int) -> None:
@@ -334,8 +352,12 @@ def _export_shard_with_state(
     traces_written = 0
     row_cursors = task.shard_row_start.copy()
     blocks = iter_shard_blocks(layout, task.shard_spatial, live_blocks, config.n_samples)
-    with contextlib.closing(blocks), os.fdopen(os.open(config.output_path, os.O_WRONLY), "wb") as output:
-        for block_slices, fetched in blocks:
+    fd = os.open(config.output_path, os.O_WRONLY)
+    try:
+        for expected, (block_slices, fetched) in zip(live_blocks, blocks, strict=True):
+            if block_slices != expected:
+                msg = f"Out-of-order shard block: expected {expected}, received {block_slices}."
+                raise RuntimeError(msg)
             if headers_region is not None:
                 hdr_block_slices = tuple(
                     slice(bs.start - h0, bs.stop - h0) for bs, h0 in zip(block_slices, hdr_starts, strict=True)
@@ -347,7 +369,7 @@ def _export_shard_with_state(
                 )
             traces_written += _decode_and_write_block(
                 state=state,
-                fd=output.fileno(),
+                fd=fd,
                 fetched=fetched,
                 block_slices=block_slices,
                 shard_live_mask=shard_live_mask,
@@ -355,6 +377,9 @@ def _export_shard_with_state(
                 block_headers=block_headers,
                 segy_factory=active_factory,
             )
+    finally:
+        os.close(fd)
+        blocks.close()
     return traces_written
 
 
@@ -369,16 +394,13 @@ def _export_shard_worker(task: _ShardExportTask) -> int:
 
 def _can_spawn_workers(plan: _ExportPlan, config: _ExportWorkerConfig) -> bool:
     """Return True when spawned worker processes are appropriate and safe for this run."""
-    if plan.num_workers <= 1:
+    if plan.num_workers <= 1 or ProcessPoolExecutor is None:
         return False
     if mp.current_process().daemon:
         logger.debug("Current process is daemonic; running sharded export in-process with threads.")
         return False
-    # Spawn must be able to import the entry point. A REPL, notebook or stdin
-    # script may lack a main module path or use a placeholder like '<stdin>'.
     main_file = getattr(__main__, "__file__", None)
-    if not main_file or not Path(main_file).is_file():
-        logger.debug("No importable main file; running sharded export in-process with threads.")
+    if not main_file or str(main_file).startswith("<"):
         return False
     try:
         pickle.dumps(config)
@@ -393,11 +415,11 @@ def _can_spawn_workers(plan: _ExportPlan, config: _ExportWorkerConfig) -> bool:
 
 def _run_in_process_tasks(
     state: _ExportWorkerState,
-    tasks: list[_ShardExportTask],
+    tasks: Iterable[_ShardExportTask],
     plan: _ExportPlan,
 ) -> int:
     """Run shard export tasks in-process sequentially (1 worker) or via threads (>1 worker)."""
-    multi_threaded = plan.num_workers > 1 and len(tasks) > 1
+    multi_threaded = plan.num_workers > 1
     prev_use_threads = numcodecs.blosc.use_threads
     prev_nthreads = numcodecs.blosc.get_nthreads()
     target_blosc = 1 if multi_threaded else max(1, plan.blosc_threads)
@@ -408,7 +430,7 @@ def _run_in_process_tasks(
         if not multi_threaded:
             return sum(
                 _export_shard_with_state(state, task)
-                for task in tqdm(tasks, total=len(tasks), unit="shard", desc="Exporting shards")
+                for task in tqdm(tasks, total=plan.num_tasks, unit="shard", desc="Exporting shards")
             )
 
         # Give each thread its own SegyFactory so create_traces does not share mutable spec state.
@@ -430,7 +452,7 @@ def _run_in_process_tasks(
                 _run_one,
                 tasks,
                 num_workers=plan.num_workers,
-                total=len(tasks),
+                total=plan.num_tasks,
                 unit="shard",
                 desc="Exporting shards",
             )
@@ -442,19 +464,24 @@ def _run_in_process_tasks(
 
 def _run_export_tasks(
     plan: _ExportPlan,
-    tasks: list[_ShardExportTask],
+    tasks: Iterable[_ShardExportTask],
     state: _ExportWorkerState,
 ) -> int:
     """Choose the execution policy before opening the pool; never retry failed writes."""
     if not _can_spawn_workers(plan, state.config):
         return _run_in_process_tasks(state, tasks, plan)
+    # loky starts a clean interpreter without re-running the caller's __main__.
+    executor = ProcessPoolExecutor(
+        max_workers=plan.num_workers,
+        initializer=_export_worker_init,
+        initargs=(state.config,),
+    )
     return sum(
-        iter_spawn_pool(
+        iter_pool(
+            executor,
+            _export_shard_worker,
+            tasks,
             num_workers=plan.num_workers,
-            initializer=_export_worker_init,
-            initargs=(state.config,),
-            worker=_export_shard_worker,
-            tasks=tasks,
             total=plan.num_tasks,
             unit="shard",
             desc="Exporting shards",
@@ -503,16 +530,14 @@ def _staged_segy_file(
     output_file: Path,
     text_header_bytes: bytes,
     binary_header_bytes: bytes,
-    total_output_bytes: int,
 ) -> Iterator[Path]:
-    """Create a pre-sized sibling staging file, atomically replacing ``output_file`` on success."""
+    """Let pwrite grow a sibling staging file, atomically replacing ``output_file`` on success."""
     tmp_output = output_file.parent / f".{output_file.name}.{secrets.token_hex(8)}.tmp"
-    staged_fd = os.open(tmp_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    staged = tmp_output.open("xb")
     try:
-        with os.fdopen(staged_fd, "wb") as fp:
+        with staged as fp:
             fp.write(text_header_bytes)
             fp.write(binary_header_bytes)
-            fp.truncate(total_output_bytes)
         yield tmp_output
         tmp_output.replace(output_file)
     except BaseException:
@@ -552,6 +577,7 @@ def try_export_sharded_to_segy(
         )
         return False
 
+    require_obstore()
     storage_options = _normalize_storage_options(input_path)
     # Sharded stores are exclusively Zarr v3 (never rely on v2 consolidated metadata).
     zarr_group = zarr_open_group(
@@ -572,33 +598,24 @@ def try_export_sharded_to_segy(
     header_array = zarr_group.get_array("headers")
     resolve_projected_header_dtype(header_array.dtype, segy_spec)
 
-    tasks, total_live_traces = _plan_live_mask_and_tasks(
-        zarr_group.get_array("trace_mask"),
-        selection_mask,
-        layout.shard_shape[:-1],
-    )
-    if total_live_traces == 0:
-        msg = "No traces will be written out. Live mask is empty."
+    trace_mask = zarr_group.get_array("trace_mask")
+    if trace_mask.shape != data_array.shape[:-1] or header_array.shape != trace_mask.shape:
+        msg = f"Shape mismatch: samples {data_array.shape}, headers {header_array.shape}, mask {trace_mask.shape}."
         raise ValueError(msg)
-
+    planner = _ShardTaskPlanner(trace_mask, selection_mask, layout.shard_shape[:-1])
     base_offset = len(text_header_bytes) + len(binary_header_bytes)
     trace_byte_size = int(factory.spec.trace.itemsize)
     n_samples = int(data_array.shape[-1])
-    plan = _plan_export(
+    plan, tasks = _plan_export(
         layout,
         n_samples,
-        len(tasks),
+        planner,
         MDIOSettings().export_cpus,
         spatial_shape=tuple(int(s) for s in data_array.shape[:-1]),
         trace_byte_size=trace_byte_size,
     )
 
-    with _staged_segy_file(
-        output_path,
-        text_header_bytes,
-        binary_header_bytes,
-        base_offset + total_live_traces * trace_byte_size,
-    ) as tmp_output:
+    with _staged_segy_file(output_path, text_header_bytes, binary_header_bytes) as tmp_output:
         worker_config = _ExportWorkerConfig(
             input_path=input_path.as_posix(),
             storage_options=storage_options,
@@ -618,8 +635,12 @@ def try_export_sharded_to_segy(
             segy_factory=factory,
         )
         traces_written = _run_export_tasks(plan, tasks, in_process_state)
+        total_live_traces = planner.total_live_traces
         if traces_written != total_live_traces:
             msg = f"Sharded export wrote {traces_written} traces, expected {total_live_traces}."
+            raise RuntimeError(msg)
+        if tmp_output.stat().st_size != base_offset + total_live_traces * trace_byte_size:
+            msg = "Sharded SEG-Y byte count does not match the planned trace offsets."
             raise RuntimeError(msg)
 
     return True

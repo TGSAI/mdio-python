@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -13,6 +14,8 @@ import numpy as np
 from mdio.core.indexing import ChunkIterator
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from numpy.typing import NDArray
     from zarr import Array as zarr_Array
 
@@ -69,60 +72,53 @@ def _window_shape(
     raise AssertionError  # pragma: no cover
 
 
-def _plan_live_mask_and_tasks(
-    trace_mask_array: zarr_Array[Any] | NDArray[np.bool_],
-    selection_mask: NDArray[np.bool_] | zarr_Array[Any] | None,
-    shard_spatial_shape: tuple[int, ...],
-    *,
-    window_bytes: int = _MASK_READ_WINDOW_BYTES,
-) -> tuple[list[_ShardExportTask], int]:
-    """Read mask windows once and ship only each worker's selected shard bits."""
-    shape = tuple(int(s) for s in trace_mask_array.shape)
-    if selection_mask is not None and shape != selection_mask.shape:
-        msg = "Selection mask and trace mask shapes do not match."
-        raise ValueError(msg)
-    if not all(shape):
-        return [], 0
+@dataclass(slots=True)
+class _ShardTaskPlanner:
+    """Stream tasks in C order, accumulating the expected trace count independently of writes."""
 
-    chunks = getattr(trace_mask_array, "chunks", None)
-    window_shape = _window_shape(shape, shard_spatial_shape, chunks, window_bytes)
-    total = 0
-    tasks: list[_ShardExportTask] = []
-    for window in ChunkIterator(shape, window_shape).iter_slices():
-        live = np.asarray(trace_mask_array[window], dtype=bool)
-        if selection_mask is not None:
-            live = live & np.asarray(selection_mask[window], dtype=bool)
-        if live.any():
-            total += _append_window(tasks, live, window, shard_spatial_shape, total)
-        del live  # Release this window before reading the next one.
-    return tasks, total
+    trace_mask: zarr_Array[Any] | NDArray[np.bool_]
+    selection_mask: NDArray[np.bool_] | zarr_Array[Any] | None
+    shards: tuple[int, ...]
+    window_bytes: int = _MASK_READ_WINDOW_BYTES
+    total_live_traces: int = field(init=False, default=0)
 
+    def __iter__(self) -> Iterator[_ShardExportTask]:
+        self.total_live_traces = 0
+        shape = tuple(int(s) for s in self.trace_mask.shape)
+        if self.selection_mask is not None and shape != self.selection_mask.shape:
+            msg = "Selection mask and trace mask shapes do not match."
+            raise ValueError(msg)
+        if not all(shape):
+            return
 
-def _append_window(
-    tasks: list[_ShardExportTask],
-    live: NDArray[np.bool_],
-    window: tuple[slice, ...],
-    shards: tuple[int, ...],
-    base: int,
-) -> int:
-    """Assign each shard the exclusive C-order prefix of live traces in each of its rows."""
-    counts = np.asarray(live.sum(axis=-1, dtype=np.int64))
-    row_start = np.cumsum(counts).reshape(counts.shape)
-    row_start -= counts
-    row_start += base
-    for block in ChunkIterator(live.shape, shards).iter_slices():
-        mask = live[block]
-        if not mask.any():
-            continue
-        region = tuple(slice(w.start + b.start, w.start + b.stop) for w, b in zip(window, block, strict=True))
-        outer = block[:-1]
-        tasks.append(
-            _ShardExportTask(
-                shard_spatial=tuple(s.start // n for s, n in zip(region, shards, strict=True)),
+        chunks = getattr(self.trace_mask, "chunks", None)
+        window_shape = _window_shape(shape, self.shards, chunks, self.window_bytes)
+        for window in ChunkIterator(shape, window_shape).iter_slices():
+            live = np.asarray(self.trace_mask[window], dtype=bool)
+            if self.selection_mask is not None:
+                live = live & np.asarray(self.selection_mask[window], dtype=bool)
+            if live.any():
+                yield from self._window_tasks(live, window)
+            del live  # Release this window before reading the next one.
+
+    def _window_tasks(self, live: NDArray[np.bool_], window: tuple[slice, ...]) -> Iterator[_ShardExportTask]:
+        """Assign each shard the exclusive C-order prefix of live traces in each of its rows."""
+        counts = np.asarray(live.sum(axis=-1, dtype=np.int64))
+        row_start = np.cumsum(counts).reshape(counts.shape)
+        row_start -= counts
+        row_start += self.total_live_traces
+        self.total_live_traces += int(counts.sum())
+        del counts
+        for block in ChunkIterator(live.shape, self.shards).iter_slices():
+            mask = live[block]
+            if not mask.any():
+                continue
+            region = tuple(slice(w.start + b.start, w.start + b.stop) for w, b in zip(window, block, strict=True))
+            outer = block[:-1]
+            yield _ShardExportTask(
+                shard_spatial=tuple(s.start // n for s, n in zip(region, self.shards, strict=True)),
                 spatial_slices=region,
                 shard_row_start=np.array(row_start[outer], copy=True),
                 packed_mask=None if mask.all() else np.packbits(mask).tobytes(),
             )
-        )
-        row_start[outer] += mask.sum(axis=-1, dtype=np.int64)
-    return int(counts.sum())
+            row_start[outer] += mask.sum(axis=-1, dtype=np.int64)

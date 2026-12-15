@@ -80,16 +80,24 @@ Pass `client="obstore"` to **both** `segy_to_mdio` and `mdio_to_segy` to use the
 streaming paths. Sharding alone does not select them. For cloud benchmarks, also
 set `MDIO__IMPORT__CLOUD_NATIVE=true` for batched header scans and
 `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER=1` to preserve the file headers for export.
-Guard multiprocessing calls in scripts with `if __name__ == "__main__":`.
+Guard multiprocessing import calls in scripts with `if __name__ == "__main__":`.
+Direct export uses isolated `loky` workers that do not re-run the script. Single-worker
+exports, interactive sessions and daemon workers run in-process. If a child inherits
+MDIO's obstore runtime through `fork`, MDIO warns and falls back to fsspec. Use
+`spawn` when creating your own worker processes to keep direct I/O available.
 
 The direct reader reuses a store per worker. It reads exact byte ranges, bypassing
 fsspec file caching. S3 connection and read timeouts map to obstore connection and
-request timeouts; retries use obstore's backoff policy. Unsupported storage options
-trigger a warning and fallback to fsspec. Check for fallback warnings when timing runs.
+request timeouts; retries use obstore's backoff policy. In S3 `config_kwargs.retries`,
+`max_attempts` counts retries and `total_max_attempts` includes the initial request
+and takes precedence. Disabled timeouts, `max_pool_connections` and GCS `cloud`
+or `cache` credentials cannot be translated faithfully and trigger a warning and
+fallback to fsspec. Check for fallback warnings when timing runs.
 
 Direct export requires a local target and POSIX `pwrite`. Windows and strict Zarr
 missing-chunk reads (`array.read_missing_chunks=False`) use the standard exporter.
-The 64 MiB mask planning window is a target, not a hard memory limit: if a whole
+MDIO streams selected shard masks and offsets to a bounded worker queue. The
+64 MiB mask planning window is a target, not a hard memory limit: if a whole
 shard-aligned strip is larger, MDIO logs its size before reading it.
 
 ### `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER`

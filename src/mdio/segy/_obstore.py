@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,11 +19,16 @@ from zarr.storage import ObjectStore as ZarrObjectStore
 from mdio.constants import OBSTORE_CLIENT
 from mdio.segy._async import start_async_loop
 
+
+class _ForkedObstoreError(RuntimeError):
+    """A forked child cannot use the parent's native obstore runtime."""
+
+
 try:
     import obstore as obstore  # noqa: PLC0414 - explicit re-export for mypy strict mode
     import obstore.store as obstore_store
 
-    OBSTORE_ERRORS: tuple[type[BaseException], ...] = (TypeError, obstore.exceptions.BaseError)
+    OBSTORE_ERRORS: tuple[type[BaseException], ...] = (TypeError, _ForkedObstoreError, obstore.exceptions.BaseError)
     _OBSTORE_AVAILABLE = True
 except ImportError:
     obstore = None  # type: ignore[assignment]
@@ -53,6 +59,7 @@ _COMMON_OPTIONS = {
     "skip_instance_cache",
     "default_block_size",
     "default_cache_type",
+    "default_fill_cache",
 }
 _S3_OPTIONS = {
     "key",
@@ -79,8 +86,16 @@ _S3_ADDITIONAL_KEY_MAP: dict[str, str] = {
     "SSEKMSKeyId": "sse_kms_key_id",
 }
 
+_OBSTORE_PID = os.getpid()
 _loop_lock = threading.Lock()
 _obstore_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _check_obstore_process() -> None:
+    """A fresh asyncio loop alone cannot restart obstore's inherited Rust worker threads."""
+    if os.getpid() != _OBSTORE_PID:
+        msg = "Cannot reuse obstore after fork; use spawn for direct I/O."
+        raise _ForkedObstoreError(msg)
 
 
 def require_obstore() -> None:
@@ -128,6 +143,7 @@ def validate_obstore_client(client: object) -> None:
 def get_obstore_loop() -> asyncio.AbstractEventLoop:
     """Return a lazily-started daemon asyncio loop dedicated to ``obstore`` async I/O."""
     global _obstore_loop  # noqa: PLW0603
+    _check_obstore_process()
     if _obstore_loop is not None and _obstore_loop.is_running():
         return _obstore_loop
 
@@ -165,6 +181,22 @@ def _apply_s3_additional_kwargs(additional: object, config: dict[str, Any]) -> N
         raise TypeError(msg)
 
 
+def _s3_max_retries(retries: object) -> int:
+    """Botocore Config.max_attempts excludes the first request; total_max_attempts includes it."""
+    if isinstance(retries, dict):
+        _check_options(retries, {"mode", "max_attempts", "total_max_attempts"}, "S3 retries")
+        if "total_max_attempts" in retries:
+            total = retries["total_max_attempts"]
+            if isinstance(total, int) and total >= 1:
+                return total - 1
+        else:
+            limit = retries.get("max_attempts")
+            if isinstance(limit, int) and limit >= 0:
+                return limit
+    msg = "Unsupported S3 config_kwargs retries."
+    raise TypeError(msg)
+
+
 def _apply_s3_config_kwargs(options: object, config: dict[str, Any], client: dict[str, Any]) -> None:
     """Preserve S3 addressing and request budgets while using obstore's own retry policy."""
     if not options:
@@ -172,7 +204,9 @@ def _apply_s3_config_kwargs(options: object, config: dict[str, Any], client: dic
     if not isinstance(options, dict):
         msg = "Expected a dictionary of S3 config_kwargs."
         raise TypeError(msg)
-    _check_options(options, {"signature_version", "s3", "connect_timeout", "read_timeout", "retries"}, "config_kwargs")
+    # aiobotocore's max_pool_connections limits active requests, not just idle connections.
+    allowed = {"signature_version", "s3", "connect_timeout", "read_timeout", "retries"}
+    _check_options(options, allowed, "config_kwargs")
     if "signature_version" in options:
         if str(options["signature_version"]).lower() != "unsigned":
             msg = "Unsupported S3 config_kwargs signature_version."
@@ -189,12 +223,12 @@ def _apply_s3_config_kwargs(options: object, config: dict[str, Any], client: dic
         config["virtual_hosted_style_request"] = s3["addressing_style"] == "virtual"
     for key, target in (("connect_timeout", "connect_timeout"), ("read_timeout", "timeout")):
         if key in options:
+            if options[key] is None:
+                msg = f"Disabling S3 {key} is not supported by obstore."
+                raise TypeError(msg)
             client[target] = f"{options[key]}s"
     if retries := options.get("retries"):
-        if not isinstance(retries, dict) or retries.keys() - {"mode", "max_attempts"} or "max_attempts" not in retries:
-            msg = "Unsupported S3 config_kwargs retries."
-            raise TypeError(msg)
-        config["retry_config"] = {"max_retries": retries["max_attempts"]}
+        config["retry_config"] = {"max_retries": _s3_max_retries(retries)}
 
 
 def _translate_s3_options(
@@ -258,6 +292,7 @@ def _translate_gcs_token(token: object, config: dict[str, Any]) -> None:
 
 def _store_options(scheme: str, storage_options: dict[str, Any]) -> dict[str, Any]:
     """Translate common fsspec storage options to ``obstore.store.from_url`` config & client options."""
+    storage_options = {key: value for key, value in storage_options.items() if value is not None}
     if not storage_options:
         return {}
     client_opts = storage_options.get("client_kwargs") or {}
@@ -317,7 +352,11 @@ def _store_for_path(fs: AbstractFileSystem, path: str, *, mkdir: bool) -> Object
 
     encoded_path = quote(path.lstrip("/"), safe="/:@")
     url = f"{scheme}://{encoded_path}"
-    return obstore_store.from_url(url, **_store_options(scheme, fs.storage_options))
+    options = getattr(fs, "storage_options", None)
+    if not isinstance(options, dict):
+        msg = f"Cannot determine storage options for {scheme} filesystem."
+        raise TypeError(msg)
+    return obstore_store.from_url(url, **_store_options(scheme, options))
 
 
 def open_range_reader(fs: AbstractFileSystem, path: str) -> Callable[[list[int], list[int]], list[Bytes]] | None:
@@ -325,6 +364,7 @@ def open_range_reader(fs: AbstractFileSystem, path: str) -> Callable[[list[int],
     require_obstore()
     parent, _, name = path.rpartition("/")
     try:
+        _check_obstore_process()
         store = _store_for_path(fs, parent or str(Path(path).parent), mkdir=False)
     except OBSTORE_ERRORS as exc:
         logger.warning("Could not initialize obstore SEG-Y reader (%s); falling back to fsspec.", exc)
@@ -335,6 +375,7 @@ def open_range_reader(fs: AbstractFileSystem, path: str) -> Callable[[list[int],
         return list(await asyncio.gather(*requests))
 
     def read(starts: list[int], ends: list[int]) -> list[Bytes]:
+        _check_obstore_process()
         if len(starts) == 1:
             return [obstore.get_range(store, name, start=starts[0], end=ends[0])]
         # Even coalesce=0 can merge adjacent requests. Preserve the planner's
@@ -362,6 +403,7 @@ def resolve_obstore(store_path: StorePath, *, mkdir: bool = True) -> tuple[Objec
         TypeError: If the Zarr store is not an ``obstore``-compatible backend.
     """
     require_obstore()
+    _check_obstore_process()
     store = store_path.store
     prefix = store_path.path.strip("/")
 

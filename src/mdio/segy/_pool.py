@@ -123,15 +123,16 @@ def iter_pool[T, R](  # noqa: PLR0913
     tasks: Iterable[T],
     *,
     num_workers: int,
-    total: int,
+    total: int | None,
     unit: str,
     desc: str,
 ) -> Generator[R]:
     """Own a thread or process pool, bounding submissions and cancelling queued work on error."""
-    max_in_flight = max(num_workers * 4, 64)
+    max_in_flight = num_workers * 2
+    pending: set[Future[R]] = set()
     try:
         task_iter = iter(tasks)
-        pending: set[Future[R]] = {executor.submit(worker, task) for task in itertools.islice(task_iter, max_in_flight)}
+        pending.update(executor.submit(worker, task) for task in itertools.islice(task_iter, max_in_flight))
         with tqdm(total=total, unit=unit, desc=desc) as pbar:
             while pending:
                 done, pending = futures_wait(pending, return_when=FIRST_COMPLETED)
@@ -141,4 +142,7 @@ def iter_pool[T, R](  # noqa: PLR0913
                     with contextlib.suppress(StopIteration):
                         pending.add(executor.submit(worker, next(task_iter)))
     finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+        # loky and stdlib executors share Future.cancel(), but not shutdown(cancel_futures=...).
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=True)
