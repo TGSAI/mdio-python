@@ -14,6 +14,7 @@ from segy.schema import Endianness
 from segy.schema import ScalarType as SegyScalarType
 from segy.standards import get_segy_standard
 
+from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.segy import _trace_fetch
 from mdio.segy._stats import StatsAccumulator
 from mdio.segy._stats import summarize_samples
@@ -392,18 +393,31 @@ class TestSummarizeAndAccumulateStats:
         assert_allclose(summary.sum, float(valid.sum()), rtol=1e-6)
         assert_allclose(summary.sum_squares, float(np.sum(valid * valid)), rtol=1e-6)
 
-    def test_preserves_nan_like_masked_values(self) -> None:
-        """``NaN`` samples are retained (not dropped) and propagate like ``np.ma.masked_values``."""
-        samples = np.array([[0.0, 2.0, np.nan], [3.0, 0.0, 4.0]], dtype=np.float32)
+    def test_nonfinite_samples_do_not_invalidate_stats_metadata(self) -> None:
+        """Only finite, non-zero samples contribute to statsV1, without changing stored amplitudes."""
+        samples = np.array([[0.0, 2.0, np.nan], [3.0, np.inf, -np.inf]], dtype=np.float32)
+        samples.flags.writeable = False
         summary = summarize_samples(samples, slab=1)
         assert summary is not None
-        masked = np.ma.masked_values(samples, 0.0, atol=1e-8)
+        acc = StatsAccumulator()
+        acc.add(summary)
+        stats = SummaryStatistics.model_validate_json(acc.finalize().model_dump_json())
+        assert (stats.count, stats.min, stats.max, stats.sum, stats.sum_squares) == (2, 2, 3, 5, 13)
+        assert summarize_samples(np.array([np.nan, np.inf, -np.inf])) is None
 
-        assert summary.count == int(masked.count())
-        assert np.isnan(summary.min)
-        assert np.isnan(summary.max)
-        assert np.isnan(summary.sum)
-        assert np.isnan(summary.sum_squares)
+    def test_stats_independent_of_spatial_grouping(self) -> None:
+        """A dense shard and its streaming inner chunks must retain the same small contributions."""
+        samples = np.array([[1e20], [1], [-1e20], [1]], dtype=np.float32)
+        results = []
+        for groups in (1, 2, 4):
+            acc = StatsAccumulator()
+            for block in reversed(np.split(samples, groups)):
+                summary = summarize_samples(block)
+                assert summary is not None
+                acc.add(summary)
+            results.append(acc.finalize())
+        assert results[0].sum == 2.0
+        assert results[0] == results[1] == results[2]
 
     def test_accumulator_does_not_clamp_positive_min_to_zero(self) -> None:
         """Accumulating all-positive summaries keeps the true minimum instead of clamping to 0."""

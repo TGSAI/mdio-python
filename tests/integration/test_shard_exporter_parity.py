@@ -22,6 +22,7 @@ from upath import UPath
 
 from mdio import mdio_to_segy
 from mdio import segy_to_mdio
+from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.builder.template_registry import TemplateRegistry
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 
@@ -322,6 +323,7 @@ class TestShardedExportParity:
         samples_grid = np.random.default_rng(31).standard_normal((8, 8, 16)).astype(np.float32)
         samples_grid[:4, :4, 4:8] = np.nan  # elided inner chunk inside time shard 0
         samples_grid[:, :, 8:16] = np.nan  # entire time shard 1 omitted on disk (triggers NotFoundError)
+        expected_count = np.count_nonzero(np.isfinite(samples_grid))
 
         _, mdio_dir = _build_mdio(
             tmp_path,
@@ -335,10 +337,13 @@ class TestShardedExportParity:
             client="obstore",
             samples=samples_grid.reshape(-1, 16),
         )
-        attrs = zarr.open_group(mdio_dir, mode="r").attrs["attributes"]
+        group = zarr.open_group(mdio_dir, mode="r")
+        attrs = group.attrs["attributes"]
         assert isinstance(attrs, dict)
         var_name = attrs["defaultVariableName"]
         assert isinstance(var_name, str)
+        stats = SummaryStatistics.model_validate_json(group[var_name].attrs["statsV1"])
+        assert stats.count == expected_count
         assert (mdio_dir / var_name / "c" / "0" / "0" / "0").exists()
         assert not (mdio_dir / var_name / "c" / "0" / "0" / "1").exists()
         _assert_export_parity(spec, mdio_dir, tmp_path, tag="elided")

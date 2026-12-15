@@ -7,8 +7,8 @@ chunks in any byte order with a trailing offset/length index, this module encode
 as soon as its traces are read and streams the compressed bytes directly through ``obstore``'s
 storage-agnostic :func:`obstore.open_writer_async` interface (S3, GCS, Azure, local, memory).
 
-Each time shard has its own bounded multipart buffer and one pending write. The trailing
-index is appended before closing each object.
+Each time shard has its own bounded multipart buffer and one bounded pending write.
+The trailing index is appended before closing each object.
 """
 
 from __future__ import annotations
@@ -39,10 +39,12 @@ if TYPE_CHECKING:
 SHARD_STREAM_BUFFER_BYTES = 5 * 1024 * 1024
 # Concurrent multipart part uploads per open shard writer inside Rust object_store.
 SHARD_WRITE_CONCURRENCY = 4
+# Python batches need not reach the multipart minimum: obstore buffers them into parts.
+SHARD_PAYLOAD_BYTES = 1024**2
 
 
 async def _write_chunk_async(writer: AsyncWritableFile, payload: bytearray) -> None:
-    """Stream one spatial block's encoded inner chunks into an open ``obstore`` writer."""
+    """Stream a bounded batch of encoded bytes into an open ``obstore`` writer."""
     await writer.write(payload)
 
 
@@ -53,12 +55,11 @@ async def _close_shard_async(writer: AsyncWritableFile, index_bytes: bytes) -> N
 
 
 class ShardColumn:
-    """Stream-encode and commit all time shards for one spatial shard column via ``obstore``.
+    """Stream-encode a spatial shard column in a newly staged, empty array via ``obstore``.
 
-    Reuses a single inner-chunk encoding buffer across all time chunks and streams each encoded
-    inner chunk immediately into an ``obstore`` :class:`AsyncWritableFile` opened lazily per
-    non-empty time shard. Calling :meth:`flush` appends each non-empty time shard's trailing index
-    and commits all time shards concurrently.
+    Each worker exclusively owns its column. If a close fails, it removes the objects
+    submitted for commit after all closes settle. Object stores do not provide a
+    transaction across keys.
     """
 
     def __init__(
@@ -114,6 +115,34 @@ class ShardColumn:
                 raise
             self._in_flight[shard_index] = None
 
+    def _submit_payload(self, shard_index: int, payload: bytearray) -> None:
+        """Keep at most one pending payload per time shard, in byte order."""
+        self._wait_slot(shard_index)
+        writer = self._writers[shard_index]
+        if writer is None:
+            writer = obstore.open_writer_async(
+                self._layout.object_store,
+                self._paths[shard_index],
+                buffer_size=SHARD_STREAM_BUFFER_BYTES,
+                max_concurrency=SHARD_WRITE_CONCURRENCY,
+            )
+            self._writers[shard_index] = writer
+        self._in_flight[shard_index] = asyncio.run_coroutine_threadsafe(
+            _write_chunk_async(writer, payload), get_obstore_loop()
+        )
+
+    def _append_chunk(self, shard_index: int, payload: bytearray, encoded: NDArray[Any]) -> bytearray:
+        """Submit full batches and return the tail; a single chunk may span several writes."""
+        remaining = memoryview(encoded).cast("B")
+        while remaining:
+            size = min(len(remaining), SHARD_PAYLOAD_BYTES - len(payload))
+            payload.extend(remaining[:size])
+            remaining = remaining[size:]
+            if len(payload) == SHARD_PAYLOAD_BYTES:
+                self._submit_payload(shard_index, payload)
+                payload = bytearray()
+        return payload
+
     def write(
         self,
         block: tuple[slice, ...],
@@ -140,7 +169,6 @@ class ShardColumn:
         local = tuple(b.start // c for b, c in zip(block, chunk_spatial, strict=True))
         flat_live = np.ravel_multi_index(live, chunk_spatial)
         chunk_2d = self._chunk.reshape(-1, chunk_depth)
-        loop = get_obstore_loop()
 
         for shard_index, index_table in enumerate(self._indices):
             payload = bytearray()
@@ -155,25 +183,13 @@ class ShardColumn:
                 if encoded is None:
                     continue
                 offset = self._offsets[shard_index]
-                payload.extend(encoded)
                 self._offsets[shard_index] = offset + encoded.nbytes
                 index_table[(*local, depth_index)] = (offset, encoded.nbytes)
+                payload = self._append_chunk(shard_index, payload, encoded)
+                del encoded
 
             if payload:
-                self._wait_slot(shard_index)
-                writer = self._writers[shard_index]
-                if writer is None:
-                    writer = obstore.open_writer_async(
-                        layout.object_store,
-                        self._paths[shard_index],
-                        buffer_size=SHARD_STREAM_BUFFER_BYTES,
-                        max_concurrency=SHARD_WRITE_CONCURRENCY,
-                    )
-                    self._writers[shard_index] = writer
-                self._in_flight[shard_index] = asyncio.run_coroutine_threadsafe(
-                    _write_chunk_async(writer, payload),
-                    loop,
-                )
+                self._submit_payload(shard_index, payload)
 
     def abort(self) -> None:
         """Settle in-flight operations and drop open writers without committing partial shards.
@@ -196,6 +212,7 @@ class ShardColumn:
         """Append trailing indices to all non-empty time shards and commit them concurrently."""
         if self._flushed:
             return
+        closing = []
         try:
             # Check every payload and encode every index before committing any object.
             for i in range(len(self._writers)):
@@ -208,7 +225,19 @@ class ShardColumn:
             loop = get_obstore_loop()
             for i, writer, index_bytes in pending:
                 self._in_flight[i] = asyncio.run_coroutine_threadsafe(_close_shard_async(writer, index_bytes), loop)
+                closing.append(self._paths[i])
             for i, _, _ in pending:
                 self._wait_slot(i)
+        except BaseException as exc:
+            # A close can fail after publishing. Wait for its siblings before deleting any key.
+            self.abort()
+            for path in closing:
+                try:
+                    obstore.delete(self._layout.object_store, path)
+                except (FileNotFoundError, obstore.exceptions.NotFoundError):
+                    continue
+                except Exception as cleanup_error:
+                    exc.add_note(f"Failed to roll back shard {path!r}: {cleanup_error}")
+            raise
         finally:
             self.abort()

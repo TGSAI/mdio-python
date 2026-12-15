@@ -5,15 +5,11 @@ from __future__ import annotations
 import math
 from array import array
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 
 from mdio.builder.schemas.v1.stats import CenteredBinHistogram
 from mdio.builder.schemas.v1.stats import SummaryStatistics
-
-if TYPE_CHECKING:
-    from collections.abc import Iterable
 
 # `np.ma.masked_values(samples, 0)` masks where `isclose(x, 0, atol=1e-8)`, i.e. |x| <= 1e-8.
 _MASKED_ZERO_ATOL = 1e-8
@@ -24,25 +20,41 @@ _STATS_SLAB_TRACES = 128
 
 @dataclass(frozen=True, slots=True)
 class ChunkStats:
-    """Compact per-chunk scalar summary transferred from workers without Pydantic overhead."""
+    """Per-chunk summary retaining the rounding residuals needed when merging chunks."""
 
     count: int
     min: float
     max: float
-    sum: float
-    sum_squares: float
+    sum_parts: tuple[float, ...]
+    sum_squares_parts: tuple[float, ...]
+
+    @property
+    def sum(self) -> float:
+        """Return the rounded sample sum for this chunk."""
+        return math.fsum(self.sum_parts)
+
+    @property
+    def sum_squares(self) -> float:
+        """Return the rounded sum of squares for this chunk."""
+        return math.fsum(self.sum_squares_parts)
 
 
-def _exact_sum(values: Iterable[float]) -> float:
-    """Exact order-independent float64 sum via Shewchuk summation, returning NaN on inf - inf."""
-    try:
-        return math.fsum(values)
-    except (ValueError, OverflowError):
-        return float("nan")
+def _sum_parts(values: list[float]) -> tuple[float, ...]:
+    """Consume trace totals, preserving any low bits lost when rounding a chunk's sum."""
+    parts = []
+    # Subtract each rounded total from the original inputs with fsum. For example,
+    # [1e20, 1] needs both terms in case another worker contributes -1e20.
+    while total := math.fsum(values):
+        if not math.isfinite(total):
+            msg = "SEG-Y sample statistics exceed the finite float64 range."
+            raise OverflowError(msg)
+        parts.append(total)
+        values.append(-total)
+    return tuple(parts)
 
 
 def empty_stats() -> SummaryStatistics:
-    """Return a zeroed :class:`SummaryStatistics` instance for datasets with no non-zero samples."""
+    """Return zeroed statistics for datasets with no finite, non-zero samples."""
     return SummaryStatistics(
         count=0,
         min=0,
@@ -54,20 +66,17 @@ def empty_stats() -> SummaryStatistics:
 
 
 def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> ChunkStats | None:
-    """Summarize samples, excluding values with ``|x| <= 1e-8`` (matching ``masked_values(..., 0)``).
+    """Summarize finite samples with ``|x| > 1e-8`` without modifying the input.
 
-    ``NaN`` values are retained (not excluded by ``|x| <= 1e-8``) and propagated through min/max/sum
-    identically to NumPy's ``np.ma.masked_values(samples, 0)``. Each trace (row along the sample
-    axis) is reduced to a float64 sum and sum-of-squares, and trace totals are folded with
-    :func:`math.fsum` so results are bit-for-bit invariant to trace ordering and slab size within
-    one inner chunk.
+    Non-finite values cannot be represented by the numeric fields in ``statsV1`` JSON.
+    Each trace is reduced in sample order so the worker's spatial tiling does not affect its totals.
 
     Args:
         samples: Decoded samples shaped ``(n_traces, n_samples)`` (or 1-D, treated as one trace).
         slab: Positive row-axis length of one statistics pass.
 
     Returns:
-        Compact :class:`ChunkStats`, or None when every value is within 1e-8 of zero.
+        Compact :class:`ChunkStats`, or None when no samples qualify.
     """
     rows = np.atleast_2d(samples)
     count = 0
@@ -81,8 +90,7 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
     for offset in range(0, n_rows, slab):
         values = rows[offset : offset + slab]
         # Exact zero test for integers avoids signed-min overflow in `np.abs(INT_MIN)`.
-        # For floats, negated `<=` preserves NaN (NaN <= atol is False), matching masked_values.
-        keep = values != 0 if is_int else ~(np.abs(values) <= _MASKED_ZERO_ATOL)
+        keep = values != 0 if is_int else np.isfinite(values) & (np.abs(values) > _MASKED_ZERO_ATOL)
         slab_count = int(np.count_nonzero(keep))
         if slab_count == 0:
             continue
@@ -90,8 +98,8 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
         kept = values[keep]
         slab_min = float(kept.min())
         slab_max = float(kept.max())
-        min_value = slab_min if min_value is None else float(np.minimum(min_value, slab_min))
-        max_value = slab_max if max_value is None else float(np.maximum(max_value, slab_max))
+        min_value = slab_min if min_value is None else min(min_value, slab_min)
+        max_value = slab_max if max_value is None else max(max_value, slab_max)
 
         # Reduce per trace (fixed sample-axis order) then fold trace totals with math.fsum so
         # inner-chunk sums are invariant to trace ordering (grid order vs file order) and slab size.
@@ -105,18 +113,13 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
         count=count,
         min=min_value,
         max=max_value,
-        sum=_exact_sum(row_sums),
-        sum_squares=_exact_sum(row_sum_squares),
+        sum_parts=_sum_parts(row_sums),
+        sum_squares_parts=_sum_parts(row_sum_squares),
     )
 
 
 class StatsAccumulator:
-    """Compact streaming accumulator for per-chunk statistics.
-
-    Stores only two C ``double`` arrays (16 bytes per live chunk) instead of retaining Pydantic
-    models, then folds totals once via :func:`math.fsum` in :meth:`finalize`. Results are
-    bit-for-bit independent of worker completion order for a given inner-chunk layout.
-    """
+    """Merge trace totals independently of worker completion order and spatial grouping."""
 
     def __init__(self) -> None:
         self._count = 0
@@ -128,10 +131,10 @@ class StatsAccumulator:
     def add(self, partial: ChunkStats) -> None:
         """Fold one non-empty chunk summary into the running accumulator."""
         self._count += partial.count
-        self._min = partial.min if self._min is None else float(np.minimum(self._min, partial.min))
-        self._max = partial.max if self._max is None else float(np.maximum(self._max, partial.max))
-        self._sums.append(partial.sum)
-        self._sum_squares.append(partial.sum_squares)
+        self._min = partial.min if self._min is None else min(self._min, partial.min)
+        self._max = partial.max if self._max is None else max(self._max, partial.max)
+        self._sums.extend(partial.sum_parts)
+        self._sum_squares.extend(partial.sum_squares_parts)
 
     def finalize(self) -> SummaryStatistics:
         """Produce the final :class:`SummaryStatistics` via :func:`math.fsum`."""
@@ -141,7 +144,7 @@ class StatsAccumulator:
             count=self._count,
             min=self._min,
             max=self._max,
-            sum=_exact_sum(self._sums),
-            sum_squares=_exact_sum(self._sum_squares),
+            sum=math.fsum(self._sums),
+            sum_squares=math.fsum(self._sum_squares),
             histogram=CenteredBinHistogram(bin_centers=[], counts=[]),
         )

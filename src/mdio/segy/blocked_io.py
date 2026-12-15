@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import iter_spawn_pool
 from mdio.segy._pool import memory_bounded_worker_count
 from mdio.segy._shard_layout import ShardLayout
+from mdio.segy._shard_writer import SHARD_PAYLOAD_BYTES
 from mdio.segy._shard_writer import SHARD_STREAM_BUFFER_BYTES
 from mdio.segy._shard_writer import SHARD_WRITE_CONCURRENCY
 from mdio.segy._stats import StatsAccumulator
@@ -67,27 +69,23 @@ def _direct_shard_worker_bytes(
     inner_chunks: tuple[int, ...],
     shards: tuple[int, ...],
 ) -> int:
-    """Estimate peak resident bytes of a worker streaming shards through ``ShardColumn``.
-
-    Because ``ShardColumn`` streams encoded inner chunks straight into ``obstore`` writers as each
-    spatial block is read, persistent shard-buffer memory is bounded by the active accumulation
-    buffer plus ``SHARD_WRITE_CONCURRENCY`` in-flight part buffers per time shard rather than the
-    full shard column's uncompressed data.
-    """
+    """Budget multipart buffers, queued payloads, shard indices and inner-chunk processing."""
     n_samples = int(worker_block[-1])
     trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
-    region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
-    effective_inner_spatial = tuple(min(c, b) for c, b in zip(inner_chunks[:-1], worker_block[:-1], strict=True))
-    column_traces = int(np.prod(effective_inner_spatial, dtype=np.int64))
-    chunk_bytes = int(np.prod(inner_chunks, dtype=np.int64)) * dtype.itemsize
+    region_traces = prod(worker_block[:-1])
+    column_traces = prod(min(c, b) for c, b in zip(inner_chunks[:-1], worker_block[:-1], strict=True))
+    chunk_bytes = prod(inner_chunks) * dtype.itemsize
     n_time_shards = -(-n_samples // shards[-1])
     stream_buffer_bytes = n_time_shards * SHARD_STREAM_BUFFER_BYTES * (1 + SHARD_WRITE_CONCURRENCY)
+    # One batch under construction, plus a pending batch and its possible native copy per writer.
+    payload_bytes = (1 + 2 * n_time_shards) * SHARD_PAYLOAD_BYTES
+    # Raw and encoded indices coexist at flush; each entry is a uint64 offset/length pair.
+    index_bytes = 2 * n_time_shards * 16 * prod(s // c for s, c in zip(shards, inner_chunks, strict=True))
     header_bytes = 2 * region_traces * TRACE_HEADER_BYTES
-    read_phase_bytes = column_traces * trace_bytes + min(
-        column_traces * trace_bytes,
-        FETCH_BATCH_BYTES,
-    )
-    return WORKER_BASE_BYTES + stream_buffer_bytes + header_bytes + chunk_bytes + read_phase_bytes
+    read_bytes = column_traces * trace_bytes + min(column_traces * trace_bytes, FETCH_BATCH_BYTES)
+    # The reusable chunk and its encoded result can both be live while a writer is blocked.
+    writer_bytes = stream_buffer_bytes + payload_bytes + index_bytes + 2 * chunk_bytes
+    return WORKER_BASE_BYTES + writer_bytes + header_bytes + read_bytes
 
 
 def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generic]) -> int:
@@ -165,8 +163,6 @@ def _run_ingest_pool(
     initargs: tuple[object, ...],
 ) -> SummaryStatistics:
     """Execute trace ingestion across spawned worker processes and fold summary statistics."""
-    # Stream compact per-chunk summaries into StatsAccumulator (16 bytes/chunk, folded once
-    # with math.fsum so results are independent of completion order for a given chunk layout).
     stats = StatsAccumulator()
     for chunk_stats in iter_spawn_pool(
         num_workers=plan.num_workers,
@@ -201,7 +197,7 @@ def to_zarr(
             opts into experimental direct streaming ``obstore`` shard writes.
 
     Returns:
-        SummaryStatistics over all ingested non-zero samples.
+        SummaryStatistics over finite, non-zero samples.
 
     Raises:  # noqa: DOC502
         ValueError: If ``client`` is not ``None`` or ``"obstore"``.

@@ -32,6 +32,7 @@ from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import serialize_to_mdio
 from mdio.segy import _obstore
 from mdio.segy import _shard_layout
+from mdio.segy import _shard_writer
 from mdio.segy import blocked_io
 from mdio.segy._pool import MAX_BLOSC_THREADS_PER_WORKER
 from mdio.segy._pool import WORKER_MEMORY_TOTAL_FRACTION
@@ -44,6 +45,7 @@ from mdio.segy.file import SegyFileInfo
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from obstore import AsyncWritableFile
     from obstore.store import ObjectStore
@@ -69,24 +71,37 @@ def _make_store(store_kind: str, tmp_path: Path) -> Store:
 class _FailingAsyncWriter:
     """Test double for ``obstore.AsyncWritableFile`` that fails on a target key suffix."""
 
-    def __init__(self, inner: AsyncWritableFile, path: str, *, fail_suffix: str, delay: float = 0.005) -> None:
+    def __init__(
+        self,
+        inner: AsyncWritableFile,
+        path: str,
+        *,
+        fail_suffix: str,
+        fail_on: Literal["write", "close", "after_close"] = "write",
+    ) -> None:
         self._inner = inner
         self._path = path
-        self._fail_suffix = fail_suffix
-        self._delay = delay
+        self._fail_on = fail_on if path.endswith(fail_suffix) else None
         self.closed = False
 
     async def write(self, data: bytes | bytearray) -> int:
-        if self._delay > 0:
-            await asyncio.sleep(self._delay)
-        if self._path.endswith(self._fail_suffix):
+        if self._fail_on == "write":
             msg = f"simulated write failure on {self._path}"
             raise RuntimeError(msg)
         return int(await self._inner.write(data))
 
     async def close(self) -> None:
+        if self._fail_on == "close":
+            msg = f"simulated close failure on {self._path}"
+            raise RuntimeError(msg)
+        if self._fail_on is None:
+            # Let the failed close finish first to exercise rollback of a still-pending sibling.
+            await asyncio.sleep(0.005)
         await self._inner.close()
         self.closed = True
+        if self._fail_on == "after_close":
+            msg = f"simulated after_close failure on {self._path}"
+            raise RuntimeError(msg)
 
 
 class TestShardColumnStoreAgnostic:
@@ -371,11 +386,43 @@ class TestShardColumnStreaming:
         assert_array_equal(arr[4:8, :4, :], samples_b.reshape((4, 4, 96)))
         assert_array_equal(arr[:, 4:, :], np.zeros((8, 4, 96), dtype=np.float32))
 
-    def test_flush_failure_propagates_and_does_not_commit_failed_shard(
+    def test_payloads_are_bounded_across_chunk_boundaries(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Splitting an encoded chunk must preserve byte offsets and limit each queued payload."""
+        arr = zarr.create_array(
+            store=ZarrObjectStore(ObstoreMemoryStore()),
+            shape=(2, 16),
+            chunks=(2, 4),
+            shards=(2, 16),
+            dtype=np.float32,
+            compressors=None,
+            zarr_format=3,
+        )
+        layout = ShardLayout.from_array(arr)
+        assert layout is not None
+        sizes: list[int] = []
+        write = _shard_writer._write_chunk_async
+
+        async def record(writer: AsyncWritableFile, payload: bytearray) -> None:
+            sizes.append(len(payload))
+            await write(writer, payload)
+
+        monkeypatch.setattr(_shard_writer, "SHARD_PAYLOAD_BYTES", 25)
+        monkeypatch.setattr(_shard_writer, "_write_chunk_async", record)
+        samples = np.arange(32, dtype=np.float32).reshape(2, 16)
+        with ShardColumn(layout, (slice(0, 2),), 16) as column:
+            column.write((slice(0, 2),), (np.arange(2),), samples)
+            column.flush()
+        assert max(sizes) <= 25
+        assert sum(sizes) == samples.nbytes
+        assert_array_equal(arr[:], samples)
+
+    @pytest.mark.parametrize("fail_on", ["write", "close", "after_close"])
+    def test_flush_failure_rolls_back_entire_column(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        fail_on: Literal["write", "close", "after_close"],
     ) -> None:
-        """A failed shard stream prevents committing the column and propagates the error."""
+        """A failed close may have published its own object, and a sibling may finish later."""
         mem = ObstoreMemoryStore()
         arr = zarr.create_array(
             store=ZarrObjectStore(mem),
@@ -401,7 +448,7 @@ class TestShardColumnStreaming:
             max_concurrency: int = 4,
         ) -> _FailingAsyncWriter:
             inner = real_open(store, path, buffer_size=buffer_size, max_concurrency=max_concurrency)
-            w = _FailingAsyncWriter(inner, path, fail_suffix="c/0/0/1")
+            w = _FailingAsyncWriter(inner, path, fail_suffix="c/0/0/0", fail_on=fail_on)
             writers.append(w)
             return w
 
@@ -409,10 +456,11 @@ class TestShardColumnStreaming:
         live = np.nonzero(np.ones((4, 4), dtype=bool))
         with ShardColumn(layout, (slice(0, 8), slice(0, 8)), 16) as column:
             column.write((slice(0, 4), slice(0, 4)), live, np.ones((16, 16), dtype=np.float32))
-            with pytest.raises(RuntimeError, match="simulated write failure"):
+            with pytest.raises(RuntimeError, match=f"simulated {fail_on} failure"):
                 column.flush()
 
-        assert any(w._path == "c/0/0/1" and not w.closed for w in writers)
+        assert writers[0].closed == (fail_on == "after_close")
+        assert writers[1].closed == (fail_on != "write")
         for key in ("c/0/0/0", "c/0/0/1"):
             with pytest.raises(FileNotFoundError):
                 obstore.head(mem, key)
@@ -593,6 +641,16 @@ class TestIngestPlanning:
         dense_bytes = blocked_io._dense_worker_bytes((256, 256, 3601), np.dtype("float32"))
         assert worker_bytes < dense_bytes // 3
         assert 16 * worker_bytes <= int(32 * 1024**3 * WORKER_MEMORY_TOTAL_FRACTION)
+
+        # Same traces and index entries, but one writer instead of 15.
+        single_writer_bytes = blocked_io._direct_shard_worker_bytes(
+            worker_block=(256, 256, 3601),
+            dtype=np.dtype("float32"),
+            inner_chunks=(128, 128, 128),
+            shards=(256, 256, 15 * 256),
+        )
+        multipart = _shard_writer.SHARD_STREAM_BUFFER_BYTES * (1 + _shard_writer.SHARD_WRITE_CONCURRENCY)
+        assert worker_bytes - single_writer_bytes >= 14 * (multipart + _shard_writer.SHARD_PAYLOAD_BYTES)
 
         # Clamping spatial inner chunks to effective worker block prevents overestimating small datasets.
         small_bytes = blocked_io._direct_shard_worker_bytes(
