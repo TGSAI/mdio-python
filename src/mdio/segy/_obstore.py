@@ -1,27 +1,27 @@
-"""Lazy ``obstore`` runtime, store binding and SEG-Y range reads."""
+"""Lazy ``obstore`` runtime, store binding, and SEG-Y input resolution."""
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 import logging
 import os
+import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from importlib.util import find_spec
-from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Protocol
 from typing import cast
 from urllib.parse import quote
 
+from fsspec import config as fsspec_config
 from zarr.storage import FsspecStore as ZarrFsspecStore
 from zarr.storage import LocalStore as ZarrLocalStore
 from zarr.storage import ObjectStore as ZarrObjectStore
 
 from mdio.constants import OBSTORE_CLIENT
-from mdio.segy._async import bounded_reads
 from mdio.segy._async import storage_loop
 from mdio.segy._obstore_options import AZURE_SCHEMES
 from mdio.segy._obstore_options import GCS_SCHEMES
@@ -39,8 +39,9 @@ class _ForkedObstoreError(UnsupportedObstoreConfigError):
 _OBSTORE_AVAILABLE: bool = find_spec("obstore") is not None
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Awaitable
-    from collections.abc import Callable
+    from pathlib import Path
 
     from fsspec import AbstractFileSystem
     from obstore import AsyncWritableFile
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from obstore import GetOptions
     from obstore import GetResult
     from obstore.store import ObjectStore
+    from upath import UPath
     from zarr.storage import StorePath
 
 
@@ -87,34 +89,6 @@ class _ObstoreModule(Protocol):
         options: GetOptions | None = ...,
     ) -> Awaitable[GetResult]: ...
 
-    def get_range(
-        self,
-        store: ObjectStore,
-        path: str,
-        *,
-        start: int,
-        end: int,
-    ) -> Bytes: ...
-
-    def get_range_async(
-        self,
-        store: ObjectStore,
-        path: str,
-        *,
-        start: int,
-        end: int,
-    ) -> Awaitable[Bytes]: ...
-
-    def get_ranges(
-        self,
-        store: ObjectStore,
-        path: str,
-        *,
-        starts: list[int],
-        ends: list[int],
-        coalesce: int = ...,
-    ) -> list[Bytes]: ...
-
     def get_ranges_async(
         self,
         store: ObjectStore,
@@ -128,12 +102,22 @@ class _ObstoreModule(Protocol):
 logger = logging.getLogger(__name__)
 
 _OBSTORE_PID: int | None = None
+_FORKED_CHILD = False
 _obstore_mod: _ObstoreModule | None = None
+
+
+def _after_fork() -> None:
+    global _FORKED_CHILD  # noqa: PLW0603
+    _FORKED_CHILD = _FORKED_CHILD or "obstore" in sys.modules
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 def _assert_not_forked() -> None:
     """Reject a forked child if the parent already initialized obstore's native runtime."""
-    if _OBSTORE_PID is not None and os.getpid() != _OBSTORE_PID:
+    if _FORKED_CHILD or (_OBSTORE_PID is not None and os.getpid() != _OBSTORE_PID):
         msg = "Cannot reuse obstore after fork; use spawn for direct I/O."
         raise _ForkedObstoreError(msg)
 
@@ -203,14 +187,49 @@ def get_obstore_loop() -> asyncio.AbstractEventLoop:
     return storage_loop("obstore")
 
 
-def _protocols(fs: AbstractFileSystem) -> tuple[str, ...]:
-    raw_proto = fs.protocol
-    return (raw_proto,) if isinstance(raw_proto, str) else tuple(raw_proto)
+_LOCAL_PROTOCOLS = frozenset({"", "file", "local"})
+_FSSPEC_CONF_PROTOCOLS: dict[str, tuple[str, ...]] = {
+    "file": ("file", "local"),
+    "s3": ("s3", "s3a"),
+    "gs": ("gs", "gcs"),
+    "abfs": ("abfs", "az", "abfss", "azure", "adl"),
+}
 
 
-def _is_local_fs(fs: AbstractFileSystem) -> bool:
-    protocols = _protocols(fs)
-    return "file" in protocols or "local" in protocols
+def _protocols(raw_protocol: str | tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw_protocol, str):
+        return (raw_protocol.lower(),)
+    return tuple(proto.lower() for proto in raw_protocol)
+
+
+def _is_local_protocol(raw_protocol: str | tuple[str, ...]) -> bool:
+    return bool(_LOCAL_PROTOCOLS.intersection(_protocols(raw_protocol)))
+
+
+def _merge_fsspec_config(scheme: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge ``fsspec.config.conf`` defaults for ``scheme`` with explicit ``options`` winning."""
+    merged: dict[str, Any] = {}
+    for proto in _FSSPEC_CONF_PROTOCOLS.get(scheme, (scheme,)):
+        if isinstance(proto_conf := fsspec_config.conf.get(proto), Mapping):
+            merged.update(proto_conf)
+    merged.update(options)
+    return merged
+
+
+def _canonical_cloud_scheme(raw_protocol: str | tuple[str, ...]) -> str:
+    """Map an fsspec protocol string or tuple to a canonical obstore cloud scheme."""
+    protocols = _protocols(raw_protocol)
+    if "memory" in protocols:
+        msg = "fsspec MemoryFileSystem cannot be shared with obstore; use Zarr ObjectStore(MemoryStore()) instead."
+        raise UnsupportedObstoreConfigError(msg)
+    if GCS_SCHEMES.intersection(protocols):
+        return "gs"
+    if S3_SCHEMES.intersection(protocols):
+        return "s3"
+    if AZURE_SCHEMES.intersection(protocols):
+        return "abfs"
+    msg = f"Unsupported fsspec protocol for direct obstore I/O: {raw_protocol!r}."
+    raise UnsupportedObstoreConfigError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,32 +251,35 @@ class _RemoteStore:
 type StoreSpec = _ExistingStore | _LocalStore | _RemoteStore
 
 
-def _classify_fsspec_store(fs: AbstractFileSystem, path: str) -> StoreSpec:
-    """Translate a filesystem and root path without initializing the native runtime."""
-    if _is_local_fs(fs):
-        return _LocalStore(path)
-    protocols = _protocols(fs)
-    if "memory" in protocols:
-        msg = "fsspec MemoryFileSystem cannot be shared with obstore; use Zarr ObjectStore(MemoryStore()) instead."
-        raise UnsupportedObstoreConfigError(msg)
-
-    if GCS_SCHEMES.intersection(protocols):
-        scheme = "gs"
-    elif S3_SCHEMES.intersection(protocols):
-        scheme = "s3"
-    elif AZURE_SCHEMES.intersection(protocols):
-        scheme = "abfs"
-    else:
-        msg = f"Unsupported fsspec protocol for direct obstore I/O: {fs.protocol!r}."
-        raise UnsupportedObstoreConfigError(msg)
-
-    encoded_path = quote(path.lstrip("/"), safe="/:@")
-    url = f"{scheme}://{encoded_path}"
-    options = getattr(fs, "storage_options", None)
-    if not isinstance(options, dict):
+def _build_remote_store_spec(
+    raw_protocol: str | tuple[str, ...],
+    path: str,
+    options: object,
+    *,
+    require_object_key: bool = False,
+    merge_fsspec_config: bool = False,
+) -> _RemoteStore:
+    """Canonicalize protocol, validate/quote the remote path, and translate fsspec options."""
+    scheme = _canonical_cloud_scheme(raw_protocol)
+    stripped = path.lstrip("/")
+    if require_object_key:
+        bucket, sep, key = stripped.partition("/")
+        segments = key.split("/")
+        if bucket in ("", ".", "..") or not sep or any(seg in ("", ".", "..") for seg in segments):
+            msg = "Remote obstore SEG-Y input requires a bucket/container and normalized object key."
+            raise UnsupportedObstoreConfigError(msg)
+    if not isinstance(options, Mapping):
         msg = f"Cannot determine storage options for {scheme} filesystem."
         raise UnsupportedObstoreConfigError(msg)
-    return _RemoteStore(url, store_options(scheme, options))
+    effective_options = _merge_fsspec_config(scheme, options) if merge_fsspec_config else dict(options)
+    return _RemoteStore(f"{scheme}://{quote(stripped, safe='/:@')}", store_options(scheme, effective_options))
+
+
+def _classify_fsspec_store(fs: AbstractFileSystem, path: str) -> StoreSpec:
+    """Translate a filesystem and root path without initializing the native runtime."""
+    if _is_local_protocol(fs.protocol):
+        return _LocalStore(path)
+    return _build_remote_store_spec(fs.protocol, path, getattr(fs, "storage_options", None))
 
 
 def open_store(spec: StoreSpec, *, mkdir: bool) -> ObjectStore:
@@ -274,39 +296,44 @@ def open_store(spec: StoreSpec, *, mkdir: bool) -> ObjectStore:
         raise UnsupportedObstoreConfigError(msg) from exc
 
 
-def open_range_reader(fs: AbstractFileSystem, path: str) -> Callable[[list[int], list[int]], list[Bytes]] | None:
-    """Bind one reusable, buffer-returning reader to a SEG-Y file for the worker lifetime."""
+def resolve_segy_obstore_input(
+    input_path: UPath,
+    *,
+    storage_options: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Resolve a SEG-Y ``UPath`` into ``(url, storage_options)`` for ``segy``'s obstore backend.
+
+    Args:
+        input_path: Normalized SEG-Y input path.
+        storage_options: Optional effective fsspec storage options (defaults to
+            ``input_path.storage_options``). ``fsspec.config.conf`` defaults for the
+            protocol are merged underneath with explicit options taking precedence.
+
+    Returns:
+        ``(url, storage_options)`` ready for ``SegyFileSettings(storage_backend="obstore", ...)``.
+
+    Raises:
+        UnsupportedObstoreConfigError: If the process is a forked child or the path/options
+            cannot be faithfully translated to ``obstore``.
+    """
     require_obstore()
-    try:
-        _assert_not_forked()
-        if _is_local_fs(fs):
-            local_path = Path(path)
-            parent, name = str(local_path.parent), local_path.name
-        else:
-            parent, sep, name = path.rpartition("/")
-            if not sep or not parent or not name:
-                msg = f"Cannot split remote object path {path!r} into parent prefix and object name for obstore."
-                raise UnsupportedObstoreConfigError(msg)
-        store = open_store(_classify_fsspec_store(fs, parent), mkdir=False)
-    except UnsupportedObstoreConfigError as exc:
-        logger.warning("Could not initialize obstore SEG-Y reader (%s); falling back to fsspec.", exc)
-        return None
-
-    def read(starts: list[int], ends: list[int]) -> list[Bytes]:
-        obstore_mod = get_obstore()
-        if len(starts) == 1:
-            return [obstore_mod.get_range(store, name, start=starts[0], end=ends[0])]
-        # Even coalesce=0 can merge adjacent requests. Preserve the planner's
-        # parallel ~8 MiB splits for contiguous scans; scattered runs can number
-        # in the thousands, so leave their scheduling to Rust.
-        if starts[1:] == ends[:-1]:
-            requests = (
-                obstore_mod.get_range_async(store, name, start=a, end=b) for a, b in zip(starts, ends, strict=True)
-            )
-            return asyncio.run_coroutine_threadsafe(bounded_reads(requests), get_obstore_loop()).result()
-        return obstore_mod.get_ranges(store, name, starts=starts, ends=ends, coalesce=0)
-
-    return read
+    _assert_not_forked()
+    protocol = input_path.protocol
+    raw_options = input_path.storage_options if storage_options is None else storage_options
+    if _is_local_protocol(protocol):
+        options = _merge_fsspec_config("file", raw_options)
+        if options:
+            msg = f"Unsupported local storage options for obstore: {sorted(options)}."
+            raise UnsupportedObstoreConfigError(msg)
+        return input_path.path, {}
+    remote = _build_remote_store_spec(
+        protocol,
+        input_path.path,
+        raw_options,
+        require_object_key=True,
+        merge_fsspec_config=True,
+    )
+    return remote.url, remote.options
 
 
 def classify_zarr_store(store_path: StorePath) -> StoreSpec:

@@ -58,20 +58,9 @@ def _iter_fetched_runs(
     for current_batch in _batch_runs(runs, itemsize):
         starts = [trace_offset + first_trace * itemsize for _, first_trace, _ in current_batch]
         ends = [start + count * itemsize for start, (_, _, count) in zip(starts, current_batch, strict=True)]
-        blobs = segy_file.read_ranges(starts, ends)
-        if len(blobs) != len(current_batch):
-            msg = (
-                f"Mismatched range count from {segy_file.url}: expected {len(current_batch)} buffers, got {len(blobs)}."
-            )
-            raise OSError(msg)
+        blobs = segy_file.read_range_buffers(starts, ends, coalesce_adjacent=False)
         for (row, _, count), blob in zip(current_batch, blobs, strict=True):
-            expected = count * itemsize
-            raw = np.frombuffer(blob, dtype=np.uint8)
-            if raw.size != expected:
-                kind = "Short read" if raw.size < expected else "Overlong read"
-                msg = f"{kind} from {segy_file.url}: expected {expected} bytes, got {raw.size}."
-                raise OSError(msg)
-            yield row, count, raw
+            yield row, count, np.frombuffer(blob, dtype=np.uint8)
         del blobs
 
 
@@ -102,8 +91,8 @@ def fetch_trace_headers(segy_file: SegyFileWrapper, trace_range: tuple[int, int]
 
     Preserves cloud-native contiguous ~8 MiB range reads while bounding raw resident memory to
     one batch (``FETCH_BATCH_BYTES``) and avoiding full-block concatenation, fancy-index copies,
-    and throwaway sample decoding. Raises ``OSError`` via :func:`_iter_fetched_runs` on short or
-    mismatched reads.
+    and throwaway sample decoding. Raises ``OSError`` via ``SegyFile.read_range_buffers`` on
+    short or mismatched reads.
 
     Args:
         segy_file: Open SEG-Y file.
@@ -155,11 +144,10 @@ def fetch_traces(
     """Fetch and decode traces into one preallocated array in ascending file order.
 
     Contiguous trace indexes are coalesced into bounded byte ranges and read via
-    ``obstore_reader`` when enabled, falling back to ``fs.cat_ranges`` (which executes
-    batches concurrently on async cloud filesystems). When the decoded dtype keeps the same
-    itemsize as the raw SEG-Y trace dtype, decoding happens in place; widening transforms fall
-    back to a dedicated output buffer. Raises ``OSError`` via :func:`_iter_fetched_runs` on short
-    or mismatched reads.
+    ``SegyFile.read_range_buffers`` using the file's configured storage backend. When the decoded
+    dtype keeps the same itemsize as the raw SEG-Y trace dtype, decoding happens in place;
+    widening transforms fall back to a dedicated output buffer. Raises ``OSError`` via
+    ``SegyFile.read_range_buffers`` on short or mismatched reads.
 
     Args:
         segy_file: Open SEG-Y file.

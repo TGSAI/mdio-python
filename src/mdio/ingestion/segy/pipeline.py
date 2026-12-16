@@ -27,7 +27,9 @@ from mdio.ingestion.segy.serializer import stage_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
 from mdio.segy import blocked_io
 from mdio.segy._obstore import resolve_obstore_client
+from mdio.segy._obstore import resolve_segy_obstore_input
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
+from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
 from mdio.segy.utilities import build_mdio_header_type
@@ -140,6 +142,23 @@ def _validate_ingest_schema(
     return use_obstore
 
 
+def _resolve_segy_input_settings(input_path: UPath, *, use_obstore: bool) -> tuple[str, SegyFileSettings]:
+    """Resolve SEG-Y input URL and explicit backend settings once for ingestion."""
+    fsspec_settings = SegyFileSettings(
+        storage_backend="fsspec",
+        storage_options=dict(input_path.storage_options),
+    )
+    fallback = (input_path.as_posix(), fsspec_settings)
+    if not use_obstore:
+        return fallback
+    try:
+        url, options = resolve_segy_obstore_input(input_path, storage_options=fsspec_settings.storage_options)
+    except UnsupportedObstoreConfigError as exc:
+        logger.warning("Could not initialize obstore SEG-Y reader (%s); falling back to fsspec.", exc)
+        return fallback
+    return url, fsspec_settings.model_copy(update={"storage_backend": "obstore", "storage_options": options})
+
+
 def segy_to_mdio(  # noqa: PLR0913
     segy_spec: SegySpec,
     mdio_template: AbstractDatasetTemplate,
@@ -187,12 +206,12 @@ def segy_to_mdio(  # noqa: PLR0913
     input_path = _normalize_path(input_path)
     output_path = _resolve_output_path(output_path, overwrite)
 
+    segy_url, segy_settings = _resolve_segy_input_settings(input_path, use_obstore=use_obstore)
     segy_file_kwargs: SegyFileArguments = {
-        "url": input_path.as_posix(),
+        "url": segy_url,
         "spec": segy_spec,
-        "settings": SegyFileSettings(storage_options=dict(input_path.storage_options)),
+        "settings": segy_settings,
         "header_overrides": segy_header_overrides,
-        "use_obstore": use_obstore,
     }
     segy_file_info = get_segy_file_info(segy_file_kwargs)
 

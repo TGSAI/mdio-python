@@ -9,10 +9,9 @@ import pytest
 from numpy.testing import assert_allclose
 from numpy.testing import assert_array_equal
 from segy.arrays import HeaderArray
-from segy.factory import SegyFactory
+from segy.config import SegyFileSettings
 from segy.schema import Endianness
 from segy.schema import ScalarType as SegyScalarType
-from segy.standards import get_segy_standard
 
 from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.segy import _trace_fetch
@@ -22,6 +21,7 @@ from mdio.segy._trace_fetch import fetch_trace_headers
 from mdio.segy._trace_fetch import fetch_traces
 from mdio.segy.file import SegyFileWrapper
 from mdio.segy.parsers import parse_headers
+from tests.unit.testing_helpers import write_test_segy
 
 if TYPE_CHECKING:
     from collections.abc import Buffer
@@ -43,23 +43,13 @@ def _write_segy(
     num_samples: int = 16,
 ) -> SegyFileWrapper:
     """Create a small SEG-Y file with deterministic trace amplitudes."""
-    spec = get_segy_standard(1.0)
-    spec.endianness = endianness
-    spec.trace.data.format = data_format
-    factory = SegyFactory(spec=spec, sample_interval=2000, samples_per_trace=num_samples)
-
-    headers = factory.create_trace_header_template(num_traces)
-    rng = np.random.default_rng(7)
-    samples = rng.uniform(-10.0, 10.0, size=(num_traces, num_samples)).astype(np.float32)
-    for idx in range(num_traces):
-        headers["inline"][idx] = 100 + idx // 6
-        headers["crossline"][idx] = 200 + idx % 6
-
-    with path.open("wb") as fp:
-        fp.write(factory.create_textual_header())
-        fp.write(factory.create_binary_header())
-        fp.write(factory.create_traces(headers, samples))
-
+    spec = write_test_segy(
+        path,
+        endianness=endianness,
+        data_format=data_format,
+        num_traces=num_traces,
+        num_samples=num_samples,
+    )
     return SegyFileWrapper(path, spec=spec)
 
 
@@ -81,7 +71,7 @@ class TestFetchTraces:
         endianness: Endianness,
         data_format: SegyScalarType,
     ) -> None:
-        """Batched ``cat_ranges`` fetch matches ``SegyFileWrapper.trace`` and on-disk raw headers bit-for-bit."""
+        """Batched range fetch matches ``SegyFileWrapper.trace`` and on-disk raw headers bit-for-bit."""
         segy_path = tmp_path / f"{endianness.value}_{data_format.value}.sgy"
         segy_file = _write_segy(
             segy_path,
@@ -107,24 +97,6 @@ class TestFetchTraces:
 
         streamed_headers = fetch_trace_headers(segy_file, (3, 19))
         assert_array_equal(streamed_headers, segy_file.trace[3:19].header)
-
-    def test_short_read_raises_os_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Truncated range responses raise ``OSError``."""
-        segy_file = _write_segy(
-            tmp_path / "short.sgy",
-            endianness=Endianness.BIG,
-            data_format=SegyScalarType.FLOAT32,
-            num_traces=16,
-        )
-        orig_cat_ranges = segy_file.fs.cat_ranges
-
-        def _truncated_cat_ranges(*args: object, **kwargs: object) -> list[bytes]:
-            blobs = orig_cat_ranges(*args, **kwargs)
-            return [blobs[0][:-1], *blobs[1:]]
-
-        monkeypatch.setattr(segy_file.fs, "cat_ranges", _truncated_cat_ranges)
-        with pytest.raises(OSError, match="Short read from"):
-            fetch_traces(segy_file, np.array([0, 4, 8], dtype=np.int64))
 
     def test_widening_decode_transform_allocates_output_buffer(
         self,
@@ -196,24 +168,23 @@ class TestFetchTraces:
         )
         # 12 non-contiguous single-trace runs (>8 requests) fit well within FETCH_BATCH_BYTES.
         indices = np.arange(0, 24, 2, dtype=np.int64)
-        orig_cat_ranges = segy_file.fs.cat_ranges
+        orig_read_range_buffers = segy_file.read_range_buffers
         orig_apply = segy_file.accessors.trace_decode_pipeline.apply
         batch_sizes: list[int] = []
         decode_sizes: list[int] = []
 
-        def _recording_cat_ranges(
-            paths: list[str], starts: list[int], ends: list[int], **kwargs: object
-        ) -> list[bytes]:
+        def _recording_read_range_buffers(
+            starts: list[int], ends: list[int], *, coalesce_adjacent: bool = True
+        ) -> object:
             batch_sizes.append(len(starts))
-            blobs: list[bytes] = orig_cat_ranges(paths, starts, ends, **kwargs)
-            return blobs
+            return orig_read_range_buffers(starts, ends, coalesce_adjacent=coalesce_adjacent)
 
         def _recording_apply(arr: np.ndarray) -> np.ndarray:
             decode_sizes.append(len(arr))
             return orig_apply(arr)
 
         monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", 5 * segy_file.spec.trace.dtype.itemsize)
-        monkeypatch.setattr(segy_file.fs, "cat_ranges", _recording_cat_ranges)
+        monkeypatch.setattr(segy_file, "read_range_buffers", _recording_read_range_buffers)
         monkeypatch.setattr(segy_file.accessors.trace_decode_pipeline, "apply", _recording_apply)
         order, traces, _ = fetch_traces(segy_file, indices)
         assert batch_sizes == [len(indices)]
@@ -222,7 +193,7 @@ class TestFetchTraces:
 
 
 class TestFetchTraceHeaders:
-    """``fetch_trace_headers`` handles empty ranges, bounds errors, short reads, and overrides."""
+    """``fetch_trace_headers`` handles empty ranges, bounds errors, and scan worker handoffs."""
 
     def test_scan_propagates_open_error(self, tmp_path: Path) -> None:
         """A failed worker open must reach the caller as the original exception."""
@@ -310,24 +281,6 @@ class TestFetchTraceHeaders:
             with pytest.raises(IndexError, match="out of bounds"):
                 fetch_trace_headers(segy_file, bad_range)
 
-    def test_short_read_raises_os_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Truncated range responses during header scans raise ``OSError``."""
-        segy_file = _write_segy(
-            tmp_path / "hdr_short.sgy",
-            endianness=Endianness.BIG,
-            data_format=SegyScalarType.FLOAT32,
-            num_traces=12,
-        )
-        orig_cat_ranges = segy_file.fs.cat_ranges
-
-        def _truncated(*args: object, **kwargs: object) -> list[bytes]:
-            blobs = orig_cat_ranges(*args, **kwargs)
-            return [blobs[0][:-1], *blobs[1:]]
-
-        monkeypatch.setattr(segy_file.fs, "cat_ranges", _truncated)
-        with pytest.raises(OSError, match="Short read from"):
-            fetch_trace_headers(segy_file, (0, 8))
-
 
 class _BufferOnly:
     """PEP 688 buffer-protocol object omitting ``__len__``."""
@@ -339,17 +292,8 @@ class _BufferOnly:
         return memoryview(self._payload)
 
 
-def _forbid_fallback(*_args: object, **_kwargs: object) -> list[Buffer]:
-    pytest.fail("Unexpected fallback reader")
-
-
-def _failed_read(_starts: list[int], _ends: list[int]) -> list[Buffer]:
-    msg = "Storage read failed"
-    raise RuntimeError(msg)
-
-
-class TestObstoreRangeReader:
-    """Direct ``obstore_reader`` buffer acceptance, batching, and error propagation."""
+class TestRangeBuffers:
+    """``read_range_buffers`` buffer acceptance, batching, and native obstore parity."""
 
     @pytest.fixture
     def segy_20(self, tmp_path: Path) -> _SegyFixture:
@@ -376,61 +320,38 @@ class TestObstoreRangeReader:
             lambda b: memoryview(np.frombuffer(b, dtype=np.uint32)),
         ],
     )
-    def test_obstore_reader_buffers_and_batching(
+    def test_range_buffers_and_batching(
         self,
         segy_20: _SegyFixture,
         monkeypatch: pytest.MonkeyPatch,
         wrap: Callable[[bytes], Buffer],
     ) -> None:
-        """``obstore_reader`` accepts PEP 688 buffers and batches without calling ``fs.cat_ranges``."""
+        """``fetch_traces`` and ``fetch_trace_headers`` accept PEP 688 buffers and pass ``coalesce_adjacent=False``."""
         path, segy_file, ref_traces = segy_20
         raw = path.read_bytes()
-        calls: list[int] = []
+        calls: list[tuple[int, bool]] = []
 
-        def _reader(starts: list[int], ends: list[int]) -> list[Buffer]:
-            calls.append(len(starts))
+        def _reader(
+            starts: list[int],
+            ends: list[int],
+            *,
+            coalesce_adjacent: bool = True,
+        ) -> list[Buffer]:
+            calls.append((len(starts), coalesce_adjacent))
             return [wrap(raw[s:e]) for s, e in zip(starts, ends, strict=True)]
 
-        monkeypatch.setattr(segy_file, "obstore_reader", _reader)
-        monkeypatch.setattr(segy_file.fs, "cat_ranges", _forbid_fallback)
+        monkeypatch.setattr(segy_file, "read_range_buffers", _reader)
         monkeypatch.setattr(_trace_fetch, "FETCH_BATCH_BYTES", 2 * segy_file.spec.trace.dtype.itemsize)
         self._assert_matches(segy_file, ref_traces, np.array([16, 0, 8, 4, 12], dtype=np.int64))
-        assert calls[:3] == [2, 2, 1]
+        assert [count for count, _ in calls[:3]] == [2, 2, 1]
+        assert all(coalesce is False for _, coalesce in calls)
 
-    @pytest.mark.parametrize(
-        "case",
-        [
-            (_failed_read, RuntimeError, "Storage read failed"),
-            (lambda _s, _e: [b"x", b"x", b"x"], OSError, "Short read from"),
-            (lambda s, e: [b"\x00" * (e[0] - s[0] + 1), b"", b""], OSError, "Overlong read from"),
-            (lambda _s, _e: [b""], OSError, "Mismatched range count"),
-            (lambda _s, _e: [None, None, None], TypeError, None),
-        ],
-    )
-    def test_reader_errors_fail_loudly(
-        self,
-        segy_20: _SegyFixture,
-        monkeypatch: pytest.MonkeyPatch,
-        case: tuple[Callable[[list[int], list[int]], object], type[Exception], str | None],
-    ) -> None:
-        """Reader exceptions and invalid responses fail loudly without calling ``fs.cat_ranges``."""
-        _, segy_file, _ = segy_20
-        reader, exc_type, match = case
-        monkeypatch.setattr(segy_file, "obstore_reader", reader)
-        monkeypatch.setattr(segy_file.fs, "cat_ranges", _forbid_fallback)
-        with pytest.raises(exc_type, match=match):
-            fetch_traces(segy_file, np.array([0, 4, 8], dtype=np.int64))
-        if exc_type is RuntimeError:
-            with pytest.raises(exc_type, match=match):
-                fetch_trace_headers(segy_file, (0, 6))
-
-    def test_real_obstore_reader(self, segy_20: _SegyFixture, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Real ``SegyFileWrapper(..., use_obstore=True).obstore_reader`` bypasses ``fs.cat_ranges``."""
+    def test_real_obstore_backend(self, segy_20: _SegyFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Native ``SegyFileWrapper(..., settings=SegyFileSettings(storage_backend='obstore'))`` matches fsspec."""
         pytest.importorskip("obstore")
         path, segy_file, ref_traces = segy_20
-        direct = SegyFileWrapper(path, spec=segy_file.spec, use_obstore=True)
-        assert callable(direct.obstore_reader)
-        monkeypatch.setattr(direct.fs, "cat_ranges", _forbid_fallback)
+        direct = SegyFileWrapper(path, spec=segy_file.spec, settings=SegyFileSettings(storage_backend="obstore"))
+        assert direct.settings.storage_backend == "obstore"
         monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", 4 * direct.spec.trace.dtype.itemsize)
         self._assert_matches(direct, ref_traces, np.array([17, 1, 2, 11, 5, 19], dtype=np.int64))
 

@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import zarr
 from numpy.testing import assert_array_equal
+from segy.config import SegyFileSettings
 from upath import UPath
 from zarr.codecs import BloscCodec
 from zarr.codecs import BytesCodec
@@ -868,16 +869,15 @@ class TestIngestPlanning:
                 segy_file_kwargs={
                     "url": "input.sgy",
                     "spec": None,
-                    "settings": None,
+                    "settings": SegyFileSettings(storage_backend="obstore"),
                     "header_overrides": None,
-                    "use_obstore": True,
                 },
                 output_path=output,
                 grid_map=grid_map,
                 data_variable_name="amplitude",
                 direct_shard_writes=True,
             )
-        assert reader.call_args.kwargs["use_obstore"] is True
+        assert reader.call_args.kwargs["settings"].storage_backend == "obstore"
 
     def test_trace_worker_fails_fast_when_obstore_array_ineligible(self, tmp_path: Path) -> None:
         """A planned direct writer must not fall back silently, even with a standard reader."""

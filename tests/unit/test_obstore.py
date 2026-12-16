@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from typing import TYPE_CHECKING
 from unittest.mock import Mock
 from unittest.mock import patch
 
+import fsspec.config
 import pytest
+from upath import UPath
 
 from mdio.segy import _obstore
 from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy._obstore_options import store_options
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 obstore_store = pytest.importorskip("obstore.store")
 
@@ -25,14 +23,28 @@ def test_forked_child_declines_inherited_runtime(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(_obstore, "_OBSTORE_PID", -1)
     with pytest.raises(RuntimeError, match="after fork"):
         _obstore.get_obstore_loop()
-    assert _obstore.open_range_reader(Mock(), "bucket/input.sgy") is None
+    with pytest.raises(UnsupportedObstoreConfigError, match="after fork"):
+        _obstore.resolve_segy_obstore_input(UPath("s3://bucket/input.sgy"))
+
+
+def test_after_fork_blocks_child_when_obstore_already_imported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A forked child rejects obstore even when the parent only imported it outside MDIO."""
+    monkeypatch.setattr(_obstore, "_OBSTORE_PID", None)
+    monkeypatch.setattr(_obstore, "_FORKED_CHILD", False)
+    assert "obstore" in sys.modules
+    _obstore._after_fork()
+    with pytest.raises(UnsupportedObstoreConfigError, match="after fork"):
+        _obstore.resolve_segy_obstore_input(UPath("s3://bucket/input.sgy"))
 
 
 def test_import_does_not_poison_fork_pid() -> None:
     """Inspect a clean interpreter before pytest or a prior test can initialize obstore."""
-    code = "import sys, mdio; from mdio.segy import _obstore; print('obstore' in sys.modules, _obstore._OBSTORE_PID)"
+    code = (
+        "import sys, mdio; from mdio.segy import _obstore; "
+        "print('obstore' in sys.modules, _obstore._OBSTORE_PID, _obstore._FORKED_CHILD)"
+    )
     output = subprocess.check_output([sys.executable, "-c", code], text=True)  # noqa: S603
-    assert output.strip() == "False None"
+    assert output.strip() == "False None False"
 
 
 def test_client_kwargs_none_and_precedence() -> None:
@@ -44,28 +56,65 @@ def test_client_kwargs_none_and_precedence() -> None:
     assert store_options("s3", options) == {"region": "us-west-2"}
 
 
-def test_local_range_reader_uses_path_name(tmp_path: Path) -> None:
-    """Local filesystems split parent and file name via pathlib rather than POSIX rpartition."""
-    fs = Mock(protocol=("file", "local"))
-    with patch.object(obstore_store, "LocalStore") as mock_local:
-        reader = _obstore.open_range_reader(fs, f"{tmp_path}/sub/input.sgy")
-    assert reader is not None
-    mock_local.assert_called_once_with(prefix=str(tmp_path / "sub"), mkdir=False)
-
-
-def test_remote_path_without_parent_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A remote path lacking a parent prefix declines obstore without pinning _OBSTORE_PID."""
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "bucket",
+        "bucket/",
+        "bucket/dir/",
+        "bucket//file.sgy",
+        "bucket/dir//file.sgy",
+        "bucket/dir/./file.sgy",
+        "bucket/dir/../file.sgy",
+        "bucket/.",
+        "bucket/..",
+        "/input.sgy",
+        "input.sgy",
+        "",
+        "user:super-secret@bucket/",
+    ],
+)
+def test_malformed_remote_object_path_rejected_without_pinning_pid(
+    bad_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed remote SEG-Y paths fail validation before pinning _OBSTORE_PID and without leaking URLs."""
     monkeypatch.setattr(_obstore, "_OBSTORE_PID", None)
-    fs = Mock(protocol="s3", storage_options={})
-    assert _obstore.open_range_reader(fs, "input.sgy") is None
+    with pytest.raises(UnsupportedObstoreConfigError, match="bucket/container") as exc_info:
+        _obstore._build_remote_store_spec("s3", bad_path, {}, require_object_key=True)
+    assert "super-secret" not in str(exc_info.value)
     assert _obstore._OBSTORE_PID is None
+
+
+def test_fsspec_config_defaults_merged_with_explicit_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``FSSPEC_*`` config defaults are preserved and overridden by explicit ``storage_options``."""
+    monkeypatch.setenv("FSSPEC_S3_ENDPOINT_URL", "http://localhost:9000")
+    monkeypatch.setenv("FSSPEC_S3_ANON", "true")
+    fresh_conf: dict[str, dict[str, object]] = {}
+    fsspec.config.set_conf_env(fresh_conf)
+    monkeypatch.setattr(fsspec.config, "conf", fresh_conf)
+
+    url, translated = _obstore.resolve_segy_obstore_input(UPath("s3://bucket/dir/input.sgy"))
+    assert url == "s3://bucket/dir/input.sgy"
+    assert translated == {
+        "endpoint": "http://localhost:9000",
+        "skip_signature": True,
+        "client_options": {"allow_http": True},
+    }
+
+    _, overridden = _obstore.resolve_segy_obstore_input(
+        UPath("s3://bucket/dir/input.sgy", endpoint_url="https://override.example")
+    )
+    assert overridden == {
+        "endpoint": "https://override.example",
+        "skip_signature": True,
+    }
 
 
 def test_unsupported_option_does_not_pin_obstore_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unsupported fsspec options fail validation before pinning _OBSTORE_PID."""
     monkeypatch.setattr(_obstore, "_OBSTORE_PID", None)
-    fs = Mock(protocol="s3", storage_options={"profile": "custom"})
-    assert _obstore.open_range_reader(fs, "bucket/input.sgy") is None
+    with pytest.raises(UnsupportedObstoreConfigError, match="profile"):
+        _obstore.resolve_segy_obstore_input(UPath("s3://bucket/input.sgy", profile="custom"))
     assert _obstore._OBSTORE_PID is None
 
 
@@ -140,27 +189,26 @@ def test_cloud_store_options(
     open_store.assert_called_once_with(f"{scheme}://bucket/survey%231%3F.mdio", **expected)
 
 
-def test_s3_range_reader_options() -> None:
+def test_s3_segy_input_options() -> None:
     """The cloud benchmark's fsspec tuning must not inadvertently disable direct reads."""
-    options = {
-        "default_block_size": 5 * 1024**2,
-        "default_cache_type": "none",
-        "default_fill_cache": False,
-        "profile": None,
-        "config_kwargs": {
+    input_path = UPath(
+        "s3://bucket/input/file.sgy",
+        default_block_size=5 * 1024**2,
+        default_cache_type="none",
+        default_fill_cache=False,
+        profile=None,
+        config_kwargs={
             "retries": {"mode": "adaptive", "max_attempts": 12},
             "connect_timeout": 5,
             "read_timeout": 30,
         },
-    }
-    with patch.object(obstore_store, "from_url") as open_store:
-        reader = _obstore.open_range_reader(Mock(protocol="s3", storage_options=options), "bucket/input/file.sgy")
-    assert reader is not None
-    open_store.assert_called_once_with(
-        "s3://bucket/input",
-        client_options={"connect_timeout": "5s", "timeout": "30s"},
-        retry_config={"max_retries": 12},
     )
+    url, translated = _obstore.resolve_segy_obstore_input(input_path)
+    assert url == "s3://bucket/input/file.sgy"
+    assert translated == {
+        "client_options": {"connect_timeout": "5s", "timeout": "30s"},
+        "retry_config": {"max_retries": 12},
+    }
 
 
 @pytest.mark.parametrize(
@@ -175,11 +223,11 @@ def test_s3_retry_budget(retries: dict[str, int], expected: int) -> None:
     obstore_store.from_url("s3://bucket", **config)
 
 
-def test_missing_storage_options_fall_back(caplog: pytest.LogCaptureFixture) -> None:
+def test_missing_storage_options_rejected() -> None:
     """A wrapped filesystem with unknown settings must not silently use default credentials."""
     fs = Mock(spec=["protocol"], protocol="s3")
-    assert _obstore.open_range_reader(fs, "bucket/input.sgy") is None
-    assert "Cannot determine storage options" in caplog.text
+    with pytest.raises(UnsupportedObstoreConfigError, match="Cannot determine storage options"):
+        _obstore._classify_fsspec_store(fs, "bucket")
 
 
 @pytest.mark.parametrize(
@@ -203,13 +251,14 @@ def test_missing_storage_options_fall_back(caplog: pytest.LogCaptureFixture) -> 
         ("unsupported", {}, "protocol"),
     ],
 )
-def test_unsupported_options_fall_back(
-    protocol: str, options: dict[str, object], reason: str, caplog: pytest.LogCaptureFixture
+def test_unsupported_options_rejected_without_leaking_values(
+    protocol: str, options: dict[str, object], reason: str
 ) -> None:
-    """Never silently drop an unsupported storage setting or expose its value in logs."""
+    """Never silently drop an unsupported storage setting or expose its value in errors."""
     fs = Mock(protocol=protocol, storage_options=options)
-    with pytest.raises(UnsupportedObstoreConfigError, match=reason):
+    with pytest.raises(UnsupportedObstoreConfigError, match=reason) as zarr_exc:
         _obstore._classify_fsspec_store(fs, "bucket")
-    assert _obstore.open_range_reader(fs, "bucket/input.sgy") is None
-    assert "falling back to fsspec" in caplog.text
-    assert "custom" not in caplog.text
+    assert "custom" not in str(zarr_exc.value)
+    with pytest.raises(UnsupportedObstoreConfigError, match=reason) as segy_exc:
+        _obstore._build_remote_store_spec(protocol, "bucket/input.sgy", options, require_object_key=True)
+    assert "custom" not in str(segy_exc.value)
