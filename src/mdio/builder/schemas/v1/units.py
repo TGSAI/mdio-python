@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from pint import UnitRegistry
 
 from mdio.builder.schemas.units import UnitEnum
 from mdio.builder.schemas.units import create_unit_model
 
-if TYPE_CHECKING:
-    from mdio.builder.schemas.core import CamelCaseStrictModel
-
-ureg: UnitRegistry[float] = UnitRegistry()
+ureg = UnitRegistry()
 ureg.formatter.default_format = "~C"  # compact, abbreviated (symbol).
 
 
@@ -30,6 +25,9 @@ class LengthUnitEnum(UnitEnum):
     MILE = ureg.mile
 
 
+LengthUnitModel = create_unit_model(LengthUnitEnum, "LengthUnitModel", "length", __name__)
+
+
 class TimeUnitEnum(UnitEnum):
     """Enum class representing units of time."""
 
@@ -42,12 +40,18 @@ class TimeUnitEnum(UnitEnum):
     DAY = ureg.day
 
 
+TimeUnitModel = create_unit_model(TimeUnitEnum, "TimeUnitModel", "time", __name__)
+
+
 class DensityUnitEnum(UnitEnum):
     """Enum class representing units of density."""
 
     GRAMS_PER_CC = ureg.gram / ureg.centimeter**3
     KILOGRAMS_PER_M3 = ureg.kilogram / ureg.meter**3
     POUNDS_PER_GAL = ureg.pounds / ureg.gallon
+
+
+DensityUnitModel = create_unit_model(DensityUnitEnum, "DensityUnitModel", "density", __name__)
 
 
 class SpeedUnitEnum(UnitEnum):
@@ -57,6 +61,9 @@ class SpeedUnitEnum(UnitEnum):
     FEET_PER_SECOND = ureg.feet / ureg.second
 
 
+SpeedUnitModel = create_unit_model(SpeedUnitEnum, "SpeedUnitModel", "speed", __name__)
+
+
 class AngleUnitEnum(UnitEnum):
     """Enum class representing units of angle."""
 
@@ -64,10 +71,16 @@ class AngleUnitEnum(UnitEnum):
     RADIANS = ureg.radian
 
 
+AngleUnitModel = create_unit_model(AngleUnitEnum, "AngleUnitModel", "angle", __name__)
+
+
 class FrequencyUnitEnum(UnitEnum):
     """Enum class representing units of frequency."""
 
     HERTZ = ureg.hertz
+
+
+FrequencyUnitModel = create_unit_model(FrequencyUnitEnum, "FrequencyUnitModel", "frequency", __name__)
 
 
 class VoltageUnitEnum(UnitEnum):
@@ -78,51 +91,7 @@ class VoltageUnitEnum(UnitEnum):
     VOLT = ureg.volt
 
 
-if TYPE_CHECKING:
-    # Pydantic's dynamic models expose only their base class to static checkers.
-    class LengthUnitModel(CamelCaseStrictModel):
-        """Model representing units of length."""
-
-        length: LengthUnitEnum
-
-    class TimeUnitModel(CamelCaseStrictModel):
-        """Model representing units of time."""
-
-        time: TimeUnitEnum
-
-    class DensityUnitModel(CamelCaseStrictModel):
-        """Model representing units of density."""
-
-        density: DensityUnitEnum
-
-    class SpeedUnitModel(CamelCaseStrictModel):
-        """Model representing units of speed."""
-
-        speed: SpeedUnitEnum
-
-    class AngleUnitModel(CamelCaseStrictModel):
-        """Model representing units of angle."""
-
-        angle: AngleUnitEnum
-
-    class FrequencyUnitModel(CamelCaseStrictModel):
-        """Model representing units of frequency."""
-
-        frequency: FrequencyUnitEnum
-
-    class VoltageUnitModel(CamelCaseStrictModel):
-        """Model representing units of voltage."""
-
-        voltage: VoltageUnitEnum
-
-else:
-    LengthUnitModel = create_unit_model(LengthUnitEnum, "LengthUnitModel", "length", __name__)
-    TimeUnitModel = create_unit_model(TimeUnitEnum, "TimeUnitModel", "time", __name__)
-    DensityUnitModel = create_unit_model(DensityUnitEnum, "DensityUnitModel", "density", __name__)
-    SpeedUnitModel = create_unit_model(SpeedUnitEnum, "SpeedUnitModel", "speed", __name__)
-    AngleUnitModel = create_unit_model(AngleUnitEnum, "AngleUnitModel", "angle", __name__)
-    FrequencyUnitModel = create_unit_model(FrequencyUnitEnum, "FrequencyUnitModel", "frequency", __name__)
-    VoltageUnitModel = create_unit_model(VoltageUnitEnum, "VoltageUnitModel", "voltage", __name__)
+VoltageUnitModel = create_unit_model(VoltageUnitEnum, "VoltageUnitModel", "voltage", __name__)
 
 
 # Composite model types
