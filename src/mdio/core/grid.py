@@ -91,13 +91,11 @@ class Grid:
 
     def get_min(self, name: str) -> float:
         """Get minimum value of a dimension by name."""
-        value: float = np.asarray(self.select_dim(name).min()).item()
-        return value
+        return self.select_dim(name).min().item()  # type: ignore[misc]
 
     def get_max(self, name: str) -> float:
         """Get maximum value of a dimension by name."""
-        value: float = np.asarray(self.select_dim(name).max()).item()
-        return value
+        return self.select_dim(name).max().item()  # type: ignore[misc]
 
     @property
     def trace_map(self) -> ZarrArray[Any]:
