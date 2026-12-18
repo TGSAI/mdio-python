@@ -19,6 +19,8 @@ class Seismic2DStreamerShotGathersTemplate(AbstractDatasetTemplate):
         self._dim_names = ("shot_point", "channel", self._data_domain)
         self._physical_coord_names = ("source_coord_x", "source_coord_y", "group_coord_x", "group_coord_y")
         self._var_chunk_shape = (16, 32, 2048)
+        self._default_sharded_chunk_shape = (16, 32, 512)
+        self._default_sharded_shard_shape = (128, 64, 1024)
 
     @property
     def _name(self) -> str:

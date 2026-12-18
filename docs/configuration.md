@@ -94,10 +94,35 @@ named directories on separate local disks do not work.
 
 ### Experimental sharded I/O
 
-Install `multidimio[sharding]` (also `cloud` for cloud filesystems). Set the template's
-`full_chunk_shape` and `full_shard_shape` before ingestion. For example, on a 3D
-post-stack volume, `(64, 64, 64)` chunks and `(256, 256, 256)` shards store 64 chunks
-per shard. Sharding requires Zarr v3.
+Install `multidimio[sharding]` (also `cloud` for cloud filesystems). To use a
+built-in template's suggested inner chunk and shard shapes, pass `sharded=True`
+to `get_template()` (or call `template.use_sharded_layout()` on a direct template
+instance), or set `full_chunk_shape` and `full_shard_shape` manually before
+ingestion. For example, on a 3D post-stack volume, `sharded=True` selects
+`(64, 64, 64)` chunks and `(256, 256, 256)` shards (64 chunks per shard).
+Sharding requires Zarr v3.
+
+```python
+from mdio import mdio_to_segy, segy_to_mdio
+from mdio.builder.template_registry import get_template
+
+# Legacy chunked layout with fsspec (default)
+legacy_template = get_template("PostStack3DTime")
+segy_to_mdio(spec, legacy_template, segy_path, mdio_path)
+mdio_to_segy(spec, mdio_path, out_segy)
+
+# Suggested sharded + chunked layout with obstore
+sharded_template = get_template("PostStack3DTime", sharded=True)
+segy_to_mdio(spec, sharded_template, segy_path, mdio_path, client="obstore")
+mdio_to_segy(spec, mdio_path, out_segy, client="obstore")
+```
+
+```{note}
+The `sharded` parameter on `get_template()` / `TemplateRegistry.get()`, the
+`use_sharded_layout()` helper, and the template `_default_sharded_chunk_shape` /
+`_default_sharded_shard_shape` attributes are temporary transition helpers and
+are expected to be removed as the new sharded pipelines stabilize.
+```
 
 If your template subclass overrides the `full_chunk_shape` getter, move the
 ingestion layout to `configured_chunk_shape`. Return a size-independent tuple

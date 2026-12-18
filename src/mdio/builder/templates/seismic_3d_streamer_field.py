@@ -32,6 +32,8 @@ class Seismic3DStreamerFieldRecordsTemplate(AbstractDatasetTemplate):
         self._physical_coord_names = ("source_coord_x", "source_coord_y", "group_coord_x", "group_coord_y")
         self._logical_coord_names = ("shot_point", "orig_field_record_num")  # ffid
         self._var_chunk_shape = (1, 1, 16, 1, 32, 1024)
+        self._default_sharded_chunk_shape = (1, 1, 16, 1, 32, 512)
+        self._default_sharded_shard_shape = (1, 1, 128, 1, 64, 1024)
 
     @property
     def _name(self) -> str:

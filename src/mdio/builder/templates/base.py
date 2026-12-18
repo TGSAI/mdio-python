@@ -15,6 +15,7 @@ from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.chunk_grid import RegularChunkShape
 from mdio.builder.schemas.chunk_grid import resolve_chunk_shape
 from mdio.builder.schemas.chunk_grid import validate_shape
+from mdio.builder.schemas.chunk_grid import validate_shard_alignment
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.schemas.dtype import StructuredType
 from mdio.builder.schemas.v1.units import AllUnitModel
@@ -24,6 +25,8 @@ from mdio.builder.templates.types import CoordinateSpec
 from mdio.builder.templates.types import DimCoordinateTypes
 
 if TYPE_CHECKING:
+    from typing import Self
+
     from mdio.builder.schemas.v1.dataset import Dataset
     from mdio.builder.templates.types import SeismicDataDomain
 
@@ -57,6 +60,9 @@ class AbstractDatasetTemplate(ABC):
         self._logical_coord_names: tuple[str, ...] = ()
         self._var_chunk_shape: tuple[int, ...] = ()
         self._var_shard_shape: tuple[int, ...] | None = None
+        # Temporary default sharded layout hooks; expected to be removed as sharded pipelines stabilize.
+        self._default_sharded_chunk_shape: tuple[int, ...] | None = None
+        self._default_sharded_shard_shape: tuple[int, ...] | None = None
         self.synthesize_missing_dims: tuple[str, ...] = ()
 
         self._builder: MDIODatasetBuilder | None = None
@@ -377,6 +383,37 @@ class AbstractDatasetTemplate(ABC):
         if shape is not None:
             validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names))
         self._var_shard_shape = shape
+
+    def use_sharded_layout(self) -> Self:
+        """Apply this template's suggested inner chunk and shard shapes.
+
+        .. note::
+            Temporary API: this method and the default sharded shape attributes
+            (``_default_sharded_chunk_shape`` and ``_default_sharded_shard_shape``) are expected
+            to be removed as the new sharded pipelines stabilize.
+
+        Returns:
+            This template instance with ``full_chunk_shape`` and ``full_shard_shape`` updated.
+
+        Raises:
+            ValueError: If this template does not define a default sharded layout or its
+                configured shapes are invalid.
+        """
+        chunks = self._default_sharded_chunk_shape
+        shards = self._default_sharded_shard_shape
+        if chunks is None or shards is None:
+            msg = (
+                f"Template {self.name!r} does not define a default sharded layout; "
+                "set `full_chunk_shape` and `full_shard_shape` explicitly."
+            )
+            raise ValueError(msg)
+        expected_ndim = len(self._dim_names)
+        validate_shape(chunks, "chunk_shape", expected_ndim=expected_ndim)
+        validate_shape(shards, "shard_shape", expected_ndim=expected_ndim)
+        validate_shard_alignment(chunks, shards)
+        self._var_chunk_shape = chunks
+        self._var_shard_shape = shards
+        return self
 
     @property
     @abstractmethod

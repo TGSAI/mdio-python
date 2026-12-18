@@ -15,6 +15,8 @@ class Seismic3DPostStackTemplate(AbstractDatasetTemplate):
         self._dim_names = ("inline", "crossline", self._data_domain)
         self._physical_coord_names = ("cdp_x", "cdp_y")
         self._var_chunk_shape = (128, 128, 128)
+        self._default_sharded_chunk_shape = (64, 64, 64)
+        self._default_sharded_shard_shape = (256, 256, 256)
 
     @property
     def _name(self) -> str:

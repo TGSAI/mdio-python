@@ -2,7 +2,9 @@
 
 import pytest
 
+from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.template_registry import TemplateRegistry
+from mdio.builder.template_registry import get_template
 from mdio.builder.templates.base import AbstractDatasetTemplate
 from mdio.builder.templates.seismic_2d_poststack import Seismic2DPostStackTemplate
 
@@ -210,3 +212,49 @@ class TestSeismicTemplates:
 
         with pytest.raises(ValueError, match="cannot use concrete extent"):
             template.build_dataset("Custom", sizes=(8, 8))
+
+    def test_all_registered_templates_define_valid_sharded_defaults(self) -> None:
+        """Every built-in template defaults to unsharded and offers a valid sharded layout."""
+        registry = TemplateRegistry()
+
+        for template_name in registry.list_all_templates():
+            legacy = get_template(template_name)
+            assert legacy.full_shard_shape is None
+
+            sharded = get_template(template_name, sharded=True)
+            assert sharded.full_shard_shape is not None
+            assert len(sharded.configured_chunk_shape) == len(sharded.dimension_names)
+            assert len(sharded.full_shard_shape) == len(sharded.dimension_names)
+
+            grid = RegularChunkGrid.resolved(
+                sharded.configured_chunk_shape,
+                sharded.full_shard_shape,
+                sharded.full_shard_shape,
+            )
+            assert grid.configuration.shard_shape == sharded.full_shard_shape
+
+    def test_use_sharded_layout_returns_self_and_errors_when_undefined_or_invalid(self) -> None:
+        """``use_sharded_layout`` updates shapes atomically and rejects missing or misaligned defaults."""
+        template = Seismic2DPostStackTemplate("time")
+        assert template.use_sharded_layout() is template
+        assert template.full_chunk_shape == (512, 256)
+        assert template.full_shard_shape == (4096, 1024)
+
+        class _NoDefaultShardingTemplate(Seismic2DPostStackTemplate):
+            def __init__(self) -> None:
+                super().__init__("time")
+                self._default_sharded_chunk_shape = None
+                self._default_sharded_shard_shape = None
+
+        no_default = _NoDefaultShardingTemplate()
+        with pytest.raises(ValueError, match="does not define a default sharded layout"):
+            no_default.use_sharded_layout()
+        assert no_default.full_shard_shape is None
+
+        misaligned = Seismic2DPostStackTemplate("time")
+        misaligned._default_sharded_chunk_shape = (64, 64)
+        misaligned._default_sharded_shard_shape = (100, 128)
+        with pytest.raises(ValueError, match="positive integer multiple"):
+            misaligned.use_sharded_layout()
+        assert misaligned.full_chunk_shape == (1024, 1024)
+        assert misaligned.full_shard_shape is None
