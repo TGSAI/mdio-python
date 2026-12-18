@@ -2248,14 +2248,14 @@ requires-dist = [
     { name = "distributed", marker = "extra == 'distributed'", specifier = ">=2026.7.0" },
     { name = "fsspec", specifier = ">=2026.9.0" },
     { name = "gcsfs", marker = "extra == 'cloud'", specifier = ">=2026.8.1" },
-    { name = "obstore", marker = "extra == 'sharding'", specifier = ">=0.12.1, <0.13" },
+    { name = "obstore", marker = "extra == 'sharding'", specifier = ">=0.12.1,<0.13" },
     { name = "pint", specifier = ">=0.25.3" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pydantic", specifier = ">=2.13.4" },
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "s3fs", marker = "extra == 'cloud'", specifier = ">=2026.9.0" },
-    { name = "segy", specifier = ">=0.6.2" },
+    { name = "segy", specifier = ">=0.7.0" },
     { name = "tqdm", specifier = ">=4.68.3" },
     { name = "universal-pathlib", specifier = ">=0.3.10" },
     { name = "xarray", specifier = ">=2026.4.0" },
@@ -3580,7 +3580,7 @@ wheels = [
 
 [[package]]
 name = "segy"
-version = "0.6.2"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fsspec" },
@@ -3592,9 +3592,9 @@ dependencies = [
     { name = "rapidfuzz" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4a/40/0eb376efb37ab2431326770740cc6ed9fceb886df2b6fe0191b5b10c50f8/segy-0.6.2.tar.gz", hash = "sha256:e454d08b78be72ee7fbfa3b22dc13fd6dcf106408dbc9b22bef8b9259d5263dc", size = 45001, upload-time = "2026-09-22T19:43:27.562Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/e4/0f7a47508b8ea2c106a7dd5acf78c76809b5ef880e120a5bb4d0b4dc39f7/segy-0.7.0.tar.gz", hash = "sha256:5102c237ff0bc8618d52ff9e9583398169518df4f284fe3011f5567da3bc117a", size = 51899, upload-time = "2026-12-17T20:39:21.033Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ba/df/0698107779a0c791eb28bbc959534e08f7434f4ca10eb07cb64ddd367340/segy-0.6.2-py3-none-any.whl", hash = "sha256:e1523138f2738935a82230265a2150563b7f384887c23e2e0d976c14538ea6eb", size = 57647, upload-time = "2026-09-22T19:43:26.292Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/f0/e806fc3375f3f5bf5c1a77af1557b0c0c7279e8dbdc24061deb2b89d4b59/segy-0.7.0-py3-none-any.whl", hash = "sha256:a6ea58f83650de0f7f6fd00b08d34ca05aa77dbba45bdd13c4a9d443e5b3e3a7", size = 66729, upload-time = "2026-12-17T20:39:20.079Z" },
 ]
 
 [[package]]
