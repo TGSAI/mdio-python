@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
@@ -29,13 +27,8 @@ from mdio.segy._obstore_options import S3_SCHEMES
 from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy._obstore_options import store_options
 
-
-class _ForkedObstoreError(UnsupportedObstoreConfigError):
-    """A forked child cannot use the parent's native obstore runtime."""
-
-
 # Check availability without importing obstore eagerly so bare `import mdio` neither pays native
-# import cost nor initializes Rust worker threads before a caller calls os.fork().
+# import cost nor initializes Rust worker threads.
 _OBSTORE_AVAILABLE: bool = find_spec("obstore") is not None
 
 if TYPE_CHECKING:
@@ -101,37 +94,7 @@ class _ObstoreModule(Protocol):
 
 logger = logging.getLogger(__name__)
 
-# Best-effort guardrail: forking after obstore is loaded is unsupported (callers
-# must use ``spawn``). ``register_at_fork`` cannot prevent deadlocks inside
-# ``os.fork()`` on a multi-threaded parent, C-level ``fork()`` before MDIO pins
-# ``_OBSTORE_PID``, or forks that happen before this module is imported.
-_OBSTORE_PID: int | None = None
-_FORKED_CHILD = False
 _obstore_mod: _ObstoreModule | None = None
-
-
-def _after_fork() -> None:
-    global _FORKED_CHILD  # noqa: PLW0603
-    _FORKED_CHILD = _FORKED_CHILD or "obstore" in sys.modules
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_after_fork)
-
-
-def _assert_not_forked() -> None:
-    """Best-effort guard rejecting a forked child that inherited obstore; use ``spawn``."""
-    if _FORKED_CHILD or (_OBSTORE_PID is not None and os.getpid() != _OBSTORE_PID):
-        msg = "Cannot reuse obstore after fork; use spawn for direct I/O."
-        raise _ForkedObstoreError(msg)
-
-
-def _check_obstore_process() -> None:
-    """Pin the runtime PID on first obstore use and reject forked children inheriting it."""
-    global _OBSTORE_PID  # noqa: PLW0603
-    _assert_not_forked()
-    if _OBSTORE_PID is None:
-        _OBSTORE_PID = os.getpid()
 
 
 def require_obstore() -> None:
@@ -151,7 +114,6 @@ def require_obstore() -> None:
 def get_obstore() -> _ObstoreModule:
     """Return the lazily imported ``obstore`` module."""
     global _obstore_mod  # noqa: PLW0603
-    _check_obstore_process()
     if _obstore_mod is None:
         require_obstore()
         _obstore_mod = cast("_ObstoreModule", importlib.import_module("obstore"))
@@ -187,7 +149,6 @@ def resolve_obstore_client(client: object) -> bool:
 
 def get_obstore_loop() -> asyncio.AbstractEventLoop:
     """Return a lazily-started daemon asyncio loop dedicated to ``obstore`` async I/O."""
-    _check_obstore_process()
     return storage_loop("obstore")
 
 
@@ -309,11 +270,10 @@ def resolve_segy_obstore_input(
         ``(url, storage_options)`` ready for ``SegyFileSettings(storage_backend="obstore", ...)``.
 
     Raises:
-        UnsupportedObstoreConfigError: If the process is a forked child or the path/options
-            cannot be faithfully translated to ``obstore``.
+        UnsupportedObstoreConfigError: If the path/options cannot be faithfully translated
+            to ``obstore``.
     """
     require_obstore()
-    _assert_not_forked()
     protocol = input_path.protocol
     raw_options = input_path.storage_options if storage_options is None else storage_options
     if _is_local_protocol(protocol):
@@ -334,7 +294,6 @@ def resolve_segy_obstore_input(
 def classify_zarr_store(store_path: StorePath) -> StoreSpec:
     """Validate a Zarr ``StorePath`` purely in Python without importing or initializing ``obstore``."""
     require_obstore()
-    _assert_not_forked()
     store = store_path.store
 
     if isinstance(store, ZarrObjectStore):

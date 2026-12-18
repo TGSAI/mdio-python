@@ -18,33 +18,11 @@ from mdio.segy._obstore_options import store_options
 obstore_store = pytest.importorskip("obstore.store")
 
 
-def test_forked_child_declines_inherited_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Avoid both the parent's asyncio loop and obstore's inherited native runtime."""
-    monkeypatch.setattr(_obstore, "_OBSTORE_PID", -1)
-    with pytest.raises(RuntimeError, match="after fork"):
-        _obstore.get_obstore_loop()
-    with pytest.raises(UnsupportedObstoreConfigError, match="after fork"):
-        _obstore.resolve_segy_obstore_input(UPath("s3://bucket/input.sgy"))
-
-
-def test_after_fork_blocks_child_when_obstore_already_imported(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A forked child rejects obstore even when the parent only imported it outside MDIO."""
-    monkeypatch.setattr(_obstore, "_OBSTORE_PID", None)
-    monkeypatch.setattr(_obstore, "_FORKED_CHILD", False)
-    assert "obstore" in sys.modules
-    _obstore._after_fork()
-    with pytest.raises(UnsupportedObstoreConfigError, match="after fork"):
-        _obstore.resolve_segy_obstore_input(UPath("s3://bucket/input.sgy"))
-
-
-def test_import_does_not_poison_fork_pid() -> None:
-    """Inspect a clean interpreter before pytest or a prior test can initialize obstore."""
-    code = (
-        "import sys, mdio; from mdio.segy import _obstore; "
-        "print('obstore' in sys.modules, _obstore._OBSTORE_PID, _obstore._FORKED_CHILD)"
-    )
+def test_import_does_not_load_obstore() -> None:
+    """Importing MDIO does not eagerly import or initialize obstore."""
+    code = "import sys, mdio; from mdio.segy import _obstore; print('obstore' in sys.modules)"
     output = subprocess.check_output([sys.executable, "-c", code], text=True)  # noqa: S603
-    assert output.strip() == "False None False"
+    assert output.strip() == "False"
 
 
 def test_client_kwargs_none_and_precedence() -> None:
@@ -79,14 +57,6 @@ def test_fsspec_config_defaults_merged_with_explicit_precedence(monkeypatch: pyt
         "endpoint": "https://override.example",
         "skip_signature": True,
     }
-
-
-def test_unsupported_option_does_not_pin_obstore_pid(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unsupported fsspec options fail validation before pinning _OBSTORE_PID."""
-    monkeypatch.setattr(_obstore, "_OBSTORE_PID", None)
-    with pytest.raises(UnsupportedObstoreConfigError, match="profile"):
-        _obstore.resolve_segy_obstore_input(UPath("s3://bucket/input.sgy", profile="custom"))
-    assert _obstore._OBSTORE_PID is None
 
 
 @pytest.mark.parametrize(

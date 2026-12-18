@@ -136,9 +136,7 @@ set `MDIO__IMPORT__CLOUD_NATIVE=true` for batched header scans and
 Guard multiprocessing import and export calls in scripts with `if __name__ == "__main__":`.
 Single-worker runs, interactive sessions, and daemon workers run sequentially in-process.
 Forking after `obstore` is loaded is unsupported — always use `spawn` when creating your own
-worker processes. As a best-effort guardrail, if MDIO detects a forked child that inherited an
-initialized `obstore` runtime, it warns and falls back to fsspec, though this cannot prevent
-deadlocks during `os.fork()` itself or forks that occur before MDIO is imported.
+worker processes.
 
 The direct reader reuses a store per worker. It reads exact byte ranges, bypassing
 fsspec file caching. S3 connection and read timeouts map to obstore connection and

@@ -19,7 +19,6 @@ from mdio.ingestion.schema import DimensionSpec
 from mdio.ingestion.schema import ResolvedSchema
 from mdio.ingestion.segy import pipeline
 from mdio.ingestion.segy.raw_headers import build_raw_header_variables
-from mdio.segy import _obstore
 from mdio.segy import file as segy_file_mod
 from mdio.segy.exceptions import GridOverrideMissingParameterError
 from tests.unit.testing_helpers import write_test_segy
@@ -313,24 +312,6 @@ class TestResolveSegyInputSettings:
         assert local_url == "/data/in.sgy"
         assert local_settings.storage_backend == "fsspec"
         assert local_settings.storage_options == {"anon": True}
-        assert "falling back to fsspec" in caplog.text
-
-    def test_forked_child_warns_and_falls_back_to_explicit_fsspec(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """A forked child falls back to explicit fsspec with a warning."""
-        pytest.importorskip("obstore")
-        monkeypatch.setenv("SEGY_STORAGE_BACKEND", "obstore")
-        monkeypatch.setattr(_obstore, "_OBSTORE_PID", -1)
-        input_path = UPath("s3://bucket/in.sgy", anon=True)
-        with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):
-            url, settings = pipeline._resolve_segy_input_settings(input_path, use_obstore=True)
-        assert url == "s3://bucket/in.sgy"
-        assert settings.storage_backend == "fsspec"
-        assert settings.storage_options == {"anon": True}
-        assert "after fork" in caplog.text
         assert "falling back to fsspec" in caplog.text
 
 

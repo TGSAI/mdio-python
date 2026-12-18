@@ -26,7 +26,6 @@ from mdio.builder.template_registry import TemplateRegistry
 from mdio.converters import mdio as mdio_converter
 from mdio.converters.type_converter import to_numpy_dtype
 from mdio.exceptions import MDIOMissingVariableError
-from mdio.segy import _obstore
 from mdio.segy import _shard_exporter
 from mdio.segy import _shard_layout
 from mdio.segy._export_plan import _ShardTaskPlanner
@@ -328,10 +327,6 @@ class TestShardedExportValidationAndGates:
         """Missing Zarr internals and CF mask/scale attributes cause direct export to fall back."""
         spec = _make_3d_spec()
         mdio_dir = _make_minimal_sharded_mdio(tmp_path / "gates.mdio", spec)
-
-        with patch.object(_obstore, "_OBSTORE_PID", -1):
-            assert try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "fork.sgy") is None
-        assert "after fork" in caplog.text
 
         with (
             patch.object(_shard_layout, "_ZARR_INTERNALS_AVAILABLE", False),
