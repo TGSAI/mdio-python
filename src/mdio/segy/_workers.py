@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from zarr import Array as zarr_Array
     from zarr import Group as zarr_Group
+    from zarr.storage import ObjectStore as ZarrObjectStore
 
     from mdio.segy._shard_layout import ShardGeometry
     from mdio.segy._stats import ChunkStats
@@ -67,7 +68,7 @@ class TraceWorkerConfig:
     """Picklable per-ingest configuration passed once to each worker."""
 
     segy_file_kwargs: SegyFileArguments
-    output_path: str
+    output_path: str | ZarrObjectStore[Any]
     storage_options: dict[str, Any] | None
     use_consolidated: bool
     data_variable_name: str

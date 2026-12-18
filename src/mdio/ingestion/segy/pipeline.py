@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from segy.config import SegyFileSettings
+from zarr.storage import ObjectStore as ZarrObjectStore
 
 from mdio.api.io import _normalize_path
 from mdio.builder.xarray_builder import validate_zarr_v3_for_sharding
@@ -26,10 +27,10 @@ from mdio.ingestion.segy.serializer import extract_non_dim_coords
 from mdio.ingestion.segy.serializer import stage_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
 from mdio.segy import blocked_io
+from mdio.segy._obstore import obstore_url
+from mdio.segy._obstore import resolve_mdio_store
 from mdio.segy._obstore import resolve_obstore_client
-from mdio.segy._obstore import resolve_segy_obstore_input
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
-from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
 from mdio.segy.utilities import build_mdio_header_type
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from segy.schema import SegySpec
     from upath import UPath
 
+    from mdio.api.io import MDIOStore
     from mdio.builder.templates.base import AbstractDatasetTemplate
     from mdio.core.dimension import Dimension
     from mdio.ingestion.schema import ResolvedSchema
@@ -51,24 +53,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _resolve_output_path(output_path: UPath | Path | str, overwrite: bool) -> UPath:
+def _resolve_output_path(output_path: UPath | Path | str, overwrite: bool, *, use_obstore: bool = False) -> MDIOStore:
     """Normalize output path and verify overwrite policy.
 
     Args:
         output_path: Output location path.
         overwrite: Whether to allow overwriting an existing directory.
+        use_obstore: Use native cloud storage for both the overwrite check and subsequent writes.
 
     Returns:
-        Normalized output path.
+        Normalized output path or configured native store.
 
     Raises:
         FileExistsError: If output path exists and overwrite is False.
     """
     output_path = _normalize_path(output_path)
-    if not overwrite and output_path.exists():
+    store = resolve_mdio_store(output_path, read_only=False) if use_obstore else output_path
+    if overwrite:
+        return store
+    exists = any(store.store.list(chunk_size=1)) if isinstance(store, ZarrObjectStore) else store.exists()
+    if exists:
         err = f"Output location '{output_path.as_posix()}' exists. Set `overwrite=True` if intended."
         raise FileExistsError(err)
-    return output_path
+    return store
 
 
 def _verify_calculated_dimensions(
@@ -137,26 +144,19 @@ def _validate_ingest_schema(
     if schema.shard_shape is not None:
         validate_zarr_v3_for_sharding(schema.default_variable_name)
     elif use_obstore:
-        warn_unsharded_obstore_fallback("ingestion", "fsspec/Zarr writes")
+        warn_unsharded_obstore_fallback("ingestion", "Zarr writes")
         return False
     return use_obstore
 
 
 def _resolve_segy_input_settings(input_path: UPath, *, use_obstore: bool) -> tuple[str, SegyFileSettings]:
     """Resolve SEG-Y input URL and explicit backend settings once for ingestion."""
-    fsspec_settings = SegyFileSettings(
-        storage_backend="fsspec",
+    settings = SegyFileSettings(
+        storage_backend="obstore" if use_obstore else "fsspec",
         storage_options=dict(input_path.storage_options),
     )
-    fallback = (input_path.as_posix(), fsspec_settings)
-    if not use_obstore:
-        return fallback
-    try:
-        url, options = resolve_segy_obstore_input(input_path, storage_options=fsspec_settings.storage_options)
-    except UnsupportedObstoreConfigError as exc:
-        logger.warning("Could not initialize obstore SEG-Y reader (%s); falling back to fsspec.", exc)
-        return fallback
-    return url, fsspec_settings.model_copy(update={"storage_backend": "obstore", "storage_options": options})
+    url = obstore_url(input_path) if use_obstore else input_path.as_posix()
+    return url, settings
 
 
 def segy_to_mdio(  # noqa: PLR0913
@@ -179,9 +179,8 @@ def segy_to_mdio(  # noqa: PLR0913
         overwrite: Whether to overwrite existing output.
         grid_overrides: Grid override configuration.
         segy_header_overrides: Specific header overrides.
-        client: ``None`` uses fsspec/Zarr. For sharded Zarr v3 stores, ``"obstore"`` enables
-            experimental direct SEG-Y range reads and streaming shard writes. Ineligible
-            inputs or outputs fall back to the standard backend with a warning.
+        client: ``None`` uses fsspec. ``"obstore"`` uses native storage options for SEG-Y
+            reads and cloud MDIO writes, with streaming writes for eligible Zarr v3 shards.
 
     Raises:  # noqa: DOC502
         RuntimeError: If grid construction did not produce a trace map or mask.
@@ -201,10 +200,10 @@ def segy_to_mdio(  # noqa: PLR0913
     # configurations fail fast before scanning SEG-Y headers.
     schema_effect = IndexStrategyRegistry().schema_effect(grid_overrides)
     schema = SchemaResolver().resolve(mdio_template, schema_effect)
-    use_obstore = _validate_ingest_schema(schema, use_obstore=use_obstore)
+    direct_shard_writes = _validate_ingest_schema(schema, use_obstore=use_obstore)
 
     input_path = _normalize_path(input_path)
-    output_path = _resolve_output_path(output_path, overwrite)
+    output_store = _resolve_output_path(output_path, overwrite, use_obstore=use_obstore)
 
     segy_url, segy_settings = _resolve_segy_input_settings(input_path, use_obstore=use_obstore)
     segy_file_kwargs: SegyFileArguments = {
@@ -249,7 +248,7 @@ def segy_to_mdio(  # noqa: PLR0913
         grid=grid,
         non_dim_coords=non_dim_coords,
         file_info=segy_file_info,
-        output_path=output_path,
+        output_path=output_store,
     )
     # Only the compressed trace map needs to survive into the bulk transfer.
     grid_map = grid.trace_map
@@ -257,8 +256,8 @@ def segy_to_mdio(  # noqa: PLR0913
     gc.collect()
     blocked_io.to_zarr(
         segy_file_kwargs=segy_file_kwargs,
-        output_path=output_path,
+        output_path=output_store,
         grid_map=grid_map,
         data_variable_name=schema.default_variable_name,
-        direct_shard_writes=use_obstore,
+        direct_shard_writes=direct_shard_writes,
     )

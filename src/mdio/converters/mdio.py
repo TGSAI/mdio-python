@@ -12,6 +12,7 @@ from tqdm.dask import TqdmCallback
 from mdio.api.io import _normalize_path
 from mdio.api.io import open_mdio
 from mdio.core.config import MDIOSettings
+from mdio.segy._obstore import resolve_mdio_store
 from mdio.segy._obstore import resolve_obstore_client
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy.blocked_io import to_segy
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 
     from segy.schema import SegySpec
     from upath import UPath
+
+    from mdio.api.io import MDIOStore
 
 
 def _resolve_export_client(client: object) -> tuple[bool, distributed.Client | None]:
@@ -61,14 +64,14 @@ def mdio_to_segy(
 
     Args:
         segy_spec: The SEG-Y specification to use for the conversion.
-        input_path: Store or URL (and cloud options) for MDIO file.
+        input_path: MDIO path with storage options for the selected backend.
         output_path: Local SEG-Y file, replaced only after the export succeeds.
         selection_mask: Boolean array selecting traces. A shape mismatch or a selection
             with no live traces raises ``ValueError``.
         client: Execution/storage client. ``None`` (default) uses the fsspec backend with Dask's
             local threaded scheduler. Pass ``"obstore"`` to opt into the experimental direct
-            streaming ``obstore`` exporter for sharded Zarr v3 stores (warns and falls back to
-            fsspec/Dask when ineligible, e.g. unsharded stores). Pass a Dask
+            streaming exporter for sharded Zarr v3 stores. Cloud paths use native obstore
+            options even when the layout requires a fallback to Dask. Pass a Dask
             ``distributed.Client`` to export across a distributed cluster. The driver and
             all workers must share the output directory at the same absolute path.
             Unsupported string identifiers raise ``ValueError``.
@@ -92,20 +95,21 @@ def mdio_to_segy(
     local_output_path = validate_local_output_path(_normalize_path(output_path))
     input_path = _normalize_path(input_path)
     use_obstore, dask_client = _resolve_export_client(client)
+    input_store = resolve_mdio_store(input_path, read_only=True) if use_obstore else input_path
 
     with staged_local_segy_path(local_output_path) as staged_path:
         expected_bytes = None
         if use_obstore:
             expected_bytes = try_export_sharded_to_segy(
                 segy_spec=segy_spec,
-                input_path=input_path,
+                input_path=input_store,
                 output_path=staged_path,
                 selection_mask=selection_mask,
             )
         if expected_bytes is None:
             with TemporaryDirectory(dir=staged_path.parent) as tmp_dir:
                 expected_bytes = _export_with_dask(
-                    segy_spec, input_path, _normalize_path(staged_path), selection_mask, dask_client, tmp_dir
+                    segy_spec, input_store, _normalize_path(staged_path), selection_mask, dask_client, tmp_dir
                 )
 
         _verify_staged_size(staged_path, expected_bytes, distributed_export=dask_client is not None)
@@ -123,7 +127,7 @@ def _verify_staged_size(staged_path: Path, expected_bytes: int, *, distributed_e
 
 def _export_with_dask(  # noqa: PLR0913
     segy_spec: SegySpec,
-    input_path: UPath,
+    input_path: MDIOStore,
     output_path: UPath,
     selection_mask: np.ndarray | None,
     dask_client: distributed.Client | None,

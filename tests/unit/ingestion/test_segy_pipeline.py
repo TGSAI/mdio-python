@@ -180,11 +180,11 @@ class TestIngestSchemaValidation:
         with zarr.config.set({"default_zarr_format": 2}), pytest.raises(ValueError, match="Zarr v3 sharding"):
             pipeline._validate_ingest_schema(schema, use_obstore=False)
 
-    def test_warns_and_downgrades_obstore_on_unsharded_schema(
+    def test_warns_and_disables_direct_writes_on_unsharded_schema(
         self,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Requesting ``client='obstore'`` on an unsharded schema warns early and downgrades."""
+        """Unsharded schemas use standard Zarr writes instead of direct shard writes."""
         schema = _schema(
             [
                 DimensionSpec(name="inline", is_spatial=True),
@@ -198,7 +198,7 @@ class TestIngestSchemaValidation:
 
 
 class TestResolveSegyInputSettings:
-    """Tests for ``_resolve_segy_input_settings`` backend selection and fallback."""
+    """Tests for explicit backend selection and native options."""
 
     def test_disabled_uses_explicit_fsspec_even_when_env_requests_obstore(
         self,
@@ -219,18 +219,18 @@ class TestResolveSegyInputSettings:
             (UPath("file:///data/dir/file#1?.sgy"), "/data/dir/file#1?.sgy", {}),
             (UPath("local:///data/dir/file.sgy"), "/data/dir/file.sgy", {}),
             (
-                UPath("s3a://bucket/dir/file#1?.sgy", anon=True, region_name="us-west-2"),
+                UPath("s3://bucket/dir/file#1?.sgy", skip_signature=True, region="us-west-2"),
                 "s3://bucket/dir/file%231%3F.sgy",
                 {"skip_signature": True, "region": "us-west-2"},
             ),
             (
-                UPath("gcs://bucket/dir/file name.sgy", token="/sa.json"),  # noqa: S106
+                UPath("gs://bucket/dir/file name.sgy", service_account="/sa.json"),
                 "gs://bucket/dir/file%20name.sgy",
                 {"service_account": "/sa.json"},
             ),
             (
-                UPath("abfss://container/dir/file.sgy", account_name="acct", sas_token="sv=2024"),  # noqa: S106
-                "abfs://container/dir/file.sgy",
+                UPath("abfss://container/dir/file.sgy", account_name="acct", sas_key="sv=2024"),
+                "abfss://container/dir/file.sgy",
                 {"account_name": "acct", "sas_key": "sv=2024"},
             ),
         ],
@@ -241,78 +241,20 @@ class TestResolveSegyInputSettings:
         expected_url: str,
         expected_options: dict[str, object],
     ) -> None:
-        """Eligible local and cloud inputs resolve to canonical obstore URLs and translated options."""
-        pytest.importorskip("obstore")
+        """Local and cloud inputs retain native options and literal object keys."""
         url, settings = pipeline._resolve_segy_input_settings(input_path, use_obstore=True)
         assert url == expected_url
         assert settings.storage_backend == "obstore"
         assert settings.storage_options == expected_options
 
-    @pytest.mark.parametrize(
-        "input_path",
-        [
-            UPath("/data/in.sgy", custom_opt="super-secret"),
-            UPath("s3://bucket/in.sgy", profile="super-secret"),
-            UPath("memory://bucket/in.sgy"),
-            UPath("http://example.com/in.sgy"),
-        ],
-    )
-    def test_unsupported_input_warns_and_falls_back_to_explicit_fsspec(
-        self,
-        input_path: UPath,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Unsupported inputs warn without exposing option values and preserve explicit fsspec settings."""
-        pytest.importorskip("obstore")
-        monkeypatch.setenv("SEGY_STORAGE_BACKEND", "obstore")
-        with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):
-            url, settings = pipeline._resolve_segy_input_settings(input_path, use_obstore=True)
-        assert url == input_path.as_posix()
-        assert settings.storage_backend == "fsspec"
-        assert settings.storage_options == dict(input_path.storage_options)
-        assert "falling back to fsspec" in caplog.text
-        assert "super-secret" not in caplog.text
-
-    def test_fsspec_env_config_is_translated_for_obstore(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``FSSPEC_*`` protocol defaults are translated into native obstore settings."""
-        pytest.importorskip("obstore")
-        monkeypatch.setenv("FSSPEC_S3_ENDPOINT_URL", "http://localhost:9000")
-        monkeypatch.setenv("FSSPEC_S3_ANON", "true")
-        fresh_conf: dict[str, dict[str, object]] = {}
-        fsspec.config.set_conf_env(fresh_conf)
-        monkeypatch.setattr(fsspec.config, "conf", fresh_conf)
-
-        url, settings = pipeline._resolve_segy_input_settings(UPath("s3://bucket/dir/in.sgy"), use_obstore=True)
-        assert url == "s3://bucket/dir/in.sgy"
+    def test_obstore_uses_segy_settings_without_fsspec_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """SEG-Y options pass through unchanged, even when fsspec has protocol defaults."""
+        monkeypatch.setattr(fsspec.config, "conf", {"s3": {"anon": True}})
+        monkeypatch.setenv("SEGY_STORAGE_OPTIONS", '{"retry_config": {"max_retries": 3}}')
+        path = UPath("s3://bucket/in.sgy", client_options={"timeout": "30s"})
+        _, settings = pipeline._resolve_segy_input_settings(path, use_obstore=True)
         assert settings.storage_backend == "obstore"
-        assert settings.storage_options == {
-            "endpoint": "http://localhost:9000",
-            "skip_signature": True,
-            "client_options": {"allow_http": True},
-        }
-
-    def test_segy_storage_options_env_never_leaks_untranslated_into_obstore(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """``SEGY_STORAGE_OPTIONS`` is translated on S3 and triggers clean fallback on local paths."""
-        pytest.importorskip("obstore")
-        monkeypatch.setenv("SEGY_STORAGE_OPTIONS", '{"anon": true}')
-
-        s3_url, s3_settings = pipeline._resolve_segy_input_settings(UPath("s3://bucket/dir/in.sgy"), use_obstore=True)
-        assert s3_url == "s3://bucket/dir/in.sgy"
-        assert s3_settings.storage_backend == "obstore"
-        assert s3_settings.storage_options == {"skip_signature": True}
-        assert "anon" not in s3_settings.storage_options
-
-        with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):
-            local_url, local_settings = pipeline._resolve_segy_input_settings(UPath("/data/in.sgy"), use_obstore=True)
-        assert local_url == "/data/in.sgy"
-        assert local_settings.storage_backend == "fsspec"
-        assert local_settings.storage_options == {"anon": True}
-        assert "falling back to fsspec" in caplog.text
+        assert settings.storage_options == {"retry_config": {"max_retries": 3}, "client_options": {"timeout": "30s"}}
 
 
 class TestSegyFileWrapperObstoreGuard:

@@ -28,7 +28,7 @@ import numpy as np
 from psutil import virtual_memory
 from zarr import open_group as zarr_open_group
 
-from mdio.api.io import _normalize_storage_options
+from mdio.api.io import _zarr_target
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
 from mdio.segy._export_plan import _ShardTaskPlanner
@@ -56,10 +56,11 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from segy.factory import SegyFactory
     from segy.schema import SegySpec
-    from upath import UPath
     from zarr import Array as zarr_Array
     from zarr import Group as zarr_Group
+    from zarr.storage import ObjectStore as ZarrObjectStore
 
+    from mdio.api.io import MDIOStore
     from mdio.segy._export_plan import _ShardExportTask
     from mdio.segy._shard_layout import ShardGeometry
     from mdio.segy._shard_reader import EncodedBlock
@@ -108,7 +109,7 @@ def _has_unsupported_cf_coding(data_array: zarr_Array[Any]) -> bool:
 class _ExportWorkerConfig:
     """Picklable per-export configuration passed once to each worker initializer."""
 
-    input_path: str
+    input_path: str | ZarrObjectStore[Any]
     storage_options: dict[str, Any] | None
     data_variable_name: str
     segy_factory: SegyFactory
@@ -357,31 +358,29 @@ def _run_export_tasks(
 def _resolve_sharded_store(
     zarr_group: zarr_Group,
 ) -> tuple[str, zarr_Array[Any], ShardCodecSpec] | None:
-    """Validate MDIO Zarr group eligibility without opening an ``obstore`` handle in the parent."""
+    """Validate MDIO Zarr group eligibility for direct shard reads."""
     attributes = zarr_group.attrs.get("attributes")
     if not isinstance(attributes, dict) or "defaultVariableName" not in attributes:
-        logger.warning(
-            "MDIO store lacks 'attributes.defaultVariableName'; falling back to standard fsspec/Dask export."
-        )
+        logger.warning("MDIO store lacks 'attributes.defaultVariableName'; falling back to standard Dask export.")
         return None
     default_variable_name = attributes["defaultVariableName"]
     if default_variable_name not in zarr_group or "headers" not in zarr_group or "trace_mask" not in zarr_group:
         logger.warning(
             "MDIO store is missing required variables (%r, 'headers', or 'trace_mask'); "
-            "falling back to standard fsspec/Dask export.",
+            "falling back to standard Dask export.",
             default_variable_name,
         )
         return None
 
     data_array = zarr_group.get_array(default_variable_name)
     if data_array.shards is None:
-        warn_unsharded_obstore_fallback("export", "fsspec/Dask export")
+        warn_unsharded_obstore_fallback("export", "Dask export")
         return None
 
     if _has_unsupported_cf_coding(data_array):
         logger.warning(
             "Sharded array %r uses CF mask/scale coding unsupported by direct obstore export; "
-            "falling back to standard fsspec/Dask export.",
+            "falling back to standard Dask export.",
             default_variable_name,
         )
         return None
@@ -394,7 +393,7 @@ def _resolve_sharded_store(
 
 def try_export_sharded_to_segy(
     segy_spec: SegySpec,
-    input_path: UPath,
+    input_path: MDIOStore,
     output_path: Path,
     selection_mask: NDArray[np.bool_] | None = None,
 ) -> int | None:
@@ -406,27 +405,25 @@ def try_export_sharded_to_segy(
 
     Args:
         segy_spec: Target SEG-Y specification for output headers and sample encoding.
-        input_path: Universal path to the input MDIO Zarr store.
+        input_path: Local path or native Zarr store for the input MDIO dataset.
         output_path: Local staging path owned by the caller.
         selection_mask: Optional boolean spatial mask restricting exported traces.
 
     Returns:
         Expected file size in bytes for the caller to verify before publishing, or ``None``
-        when ineligible so the caller can fall back to the standard fsspec/Dask path.
+        when ineligible so the caller can fall back to the standard Dask path.
 
     Raises:
         ValueError: If array shapes mismatch or the selection contains no live traces.
     """
     if not hasattr(os, "pwrite"):
-        logger.warning(
-            "Direct 'obstore' SEG-Y export requires POSIX os.pwrite; falling back to standard fsspec/Dask export."
-        )
+        logger.warning("Direct 'obstore' SEG-Y export requires POSIX os.pwrite; falling back to standard Dask export.")
         return None
 
-    storage_options = _normalize_storage_options(input_path)
+    store, storage_options = _zarr_target(input_path)
     # Sharded stores are exclusively Zarr v3 (never rely on v2 consolidated metadata).
     zarr_group = zarr_open_group(
-        input_path.as_posix(),
+        store,
         mode="r",
         storage_options=storage_options,
         use_consolidated=False,
@@ -460,7 +457,7 @@ def try_export_sharded_to_segy(
 
     output_path.write_bytes(file_header)
     worker_config = _ExportWorkerConfig(
-        input_path=input_path.as_posix(),
+        input_path=store,
         storage_options=storage_options,
         data_variable_name=default_variable_name,
         segy_factory=factory,

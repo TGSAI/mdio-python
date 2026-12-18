@@ -16,7 +16,7 @@ from dask.array import map_blocks
 from psutil import virtual_memory
 from zarr import open_group as zarr_open_group
 
-from mdio.api.io import _normalize_storage_options
+from mdio.api.io import _zarr_target
 from mdio.constants import SEGY_INGEST_INCOMPLETE
 from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
@@ -44,10 +44,10 @@ from mdio.segy.utilities import find_trailing_ones_index
 if TYPE_CHECKING:
     from numpy.typing import NDArray
     from segy import SegyFactory
-    from upath import UPath
     from zarr import Array as zarr_Array
     from zarr import Group as zarr_Group
 
+    from mdio.api.io import MDIOStore
     from mdio.builder.schemas.v1.stats import SummaryStatistics
     from mdio.segy._shard_layout import ShardGeometry
     from mdio.segy.file import SegyFileArguments
@@ -143,7 +143,7 @@ def _run_ingest_pool(
 
 def to_zarr(
     segy_file_kwargs: SegyFileArguments,
-    output_path: UPath,
+    output_path: MDIOStore,
     grid_map: zarr_Array[Any],
     data_variable_name: str,
     *,
@@ -153,7 +153,7 @@ def to_zarr(
 
     Args:
         segy_file_kwargs: SEG-Y file arguments.
-        output_path: Output universal path for the output MDIO dataset.
+        output_path: Output path or native Zarr store for the MDIO dataset.
         grid_map: Zarr array with grid map for the traces.
         data_variable_name: Name of the data variable in the dataset.
         direct_shard_writes: Request streaming writes independently of the SEG-Y reader backend.
@@ -168,9 +168,9 @@ def to_zarr(
     use_consolidated = zarr_format == ZarrFormat.V2
 
     # Open zarr group once in main process (single source of truth for layout, planning, and stats).
-    storage_options = _normalize_storage_options(output_path)
+    store, storage_options = _zarr_target(output_path)
     zarr_group = zarr_open_group(
-        output_path.as_posix(),
+        store,
         mode="r+",
         storage_options=storage_options,
         use_consolidated=use_consolidated,
@@ -189,7 +189,7 @@ def to_zarr(
     # inside each worker, so we avoid both re-pickling per block and materializing the full dense map.
     worker_config = TraceWorkerConfig(
         segy_file_kwargs=segy_file_kwargs,
-        output_path=output_path.as_posix(),
+        output_path=store,
         storage_options=storage_options,
         use_consolidated=use_consolidated,
         data_variable_name=data_variable_name,

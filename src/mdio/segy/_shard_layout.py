@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 import numpy as np
+from zarr.storage import LocalStore as ZarrLocalStore
+from zarr.storage import ObjectStore as ZarrObjectStore
 
-from mdio.segy._obstore import classify_zarr_store
-from mdio.segy._obstore import open_store
-from mdio.segy._obstore_options import UnsupportedObstoreConfigError
+from mdio.segy._obstore import get_obstore
+from mdio.segy._obstore import require_obstore
 
 # Zarr v3 does not yet expose a public streaming shard-assembly API; guard internal imports so an
 # incompatible future Zarr release cleanly disables direct shard I/O without breaking imports.
@@ -40,8 +41,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from obstore.store import ObjectStore
     from zarr import Array as zarr_Array
-
-    from mdio.segy._obstore import StoreSpec
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +66,9 @@ class ShardGeometry:
 
 @dataclass(frozen=True, slots=True)
 class ShardCodecSpec:
-    """Zarr v3 codecs and backend descriptor validated without opening a store."""
+    """Zarr v3 codecs and storage for a validated sharded array."""
 
-    store: StoreSpec
+    store: ZarrLocalStore | ZarrObjectStore[Any]
     chunk_shape: tuple[int, ...]
     shard_shape: tuple[int, ...]
     chunks_per_shard: tuple[int, ...]
@@ -152,11 +151,11 @@ def _build_codec_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ShardC
     if data_array.ndim < _MIN_SHARD_NDIM:
         msg = f"Array {data_array.name!r} needs at least {_MIN_SHARD_NDIM} dimensions for direct shard I/O"
         raise IneligibleShardLayoutError(msg)
-    try:
-        store = classify_zarr_store(data_array.store_path)
-    except UnsupportedObstoreConfigError as exc:
-        msg = f"Cannot use obstore for sharded array {data_array.name!r} ({exc})"
-        raise IneligibleShardLayoutError(msg) from exc
+    require_obstore()
+    store = data_array.store
+    if not isinstance(store, (ZarrLocalStore, ZarrObjectStore)):
+        msg = f"Array {data_array.name!r} requires an obstore-compatible Zarr store, got {type(store).__name__}"
+        raise IneligibleShardLayoutError(msg)
 
     metadata, codec = _validate_array_layout(data_array, read_only=read_only)
     try:
@@ -225,7 +224,11 @@ class ShardLayout:
         if spec.geometry != expected:
             msg = f"Shard layout changed for {data_array.name!r}: expected {expected}, got {spec.geometry}."
             raise RuntimeError(msg)
-        return cls(spec, open_store(spec.store, mkdir=not read_only), data_array.store_path.path.strip("/"))
+        if isinstance(spec.store, ZarrLocalStore):
+            store = get_obstore().store.LocalStore(prefix=spec.store.root, mkdir=not read_only)
+        else:
+            store = spec.store.store
+        return cls(spec, store, data_array.store_path.path.strip("/"))
 
     def new_index_table(self) -> NDArray[np.uint64]:
         """Allocate an empty ``(*chunks_per_shard, 2)`` little-endian uint64 shard index table."""

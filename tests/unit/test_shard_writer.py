@@ -39,7 +39,6 @@ from mdio.segy import _shard_layout
 from mdio.segy import _shard_writer
 from mdio.segy import _workers
 from mdio.segy import blocked_io
-from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy._pool import MAX_BLOSC_THREADS_PER_WORKER
 from mdio.segy._pool import WORKER_MEMORY_TOTAL_FRACTION
 from mdio.segy._pool import blosc_threads_per_worker
@@ -70,10 +69,8 @@ def _make_store(store_kind: str, tmp_path: Path) -> Store:
         return LocalStore(tmp_path / "local.zarr")
     if store_kind == "obstore_memory":
         return ZarrObjectStore(ObstoreMemoryStore())
-    if store_kind == "fsspec_local":
-        target = tmp_path / "fsspec_local.zarr"
-        target.mkdir(parents=True, exist_ok=True)
-        return FsspecStore.from_url(str(target), storage_options={"auto_mkdir": True})
+    if store_kind == "obstore_local":
+        return ZarrObjectStore(obstore.store.LocalStore(prefix=tmp_path / "native.zarr", mkdir=True))
     msg = f"Unknown store_kind: {store_kind}"
     raise ValueError(msg)
 
@@ -121,9 +118,9 @@ class _FailingAsyncWriter:
 
 
 class TestShardColumnStoreAgnostic:
-    """Store-agnostic streaming shard assembly across LocalStore, ObjectStore, and FsspecStore."""
+    """Store-agnostic streaming shard assembly across LocalStore and ObjectStore."""
 
-    @pytest.mark.parametrize("store_kind", ["local", "obstore_memory", "fsspec_local"])
+    @pytest.mark.parametrize("store_kind", ["local", "obstore_memory", "obstore_local"])
     @pytest.mark.parametrize("compressors", [None, BloscCodec(cname="zstd", clevel=3)])
     def test_roundtrip_full_edge_and_empty_shards(
         self,
@@ -233,18 +230,17 @@ class TestShardColumnStoreAgnostic:
         with pytest.raises(ImportError, match=r"multidimio\[sharding\]"):
             ShardCodecSpec.from_array(sharded)
 
-    def test_unsupported_store_raises_config_error(self) -> None:
-        """Stores unsupported by ``obstore`` (such as Zarr's ``MemoryStore``) raise config error."""
+    def test_fsspec_store_is_not_reinterpreted_as_obstore(self, tmp_path: Path) -> None:
+        """An existing fsspec store stays on standard Zarr I/O."""
         arr = zarr.create_array(
-            store=ZarrMemoryStore(),
+            store=FsspecStore.from_url(str(tmp_path), storage_options={"auto_mkdir": True}),
             shape=(8, 8),
             chunks=(4, 4),
             shards=(8, 8),
             dtype=np.float32,
             zarr_format=3,
         )
-        with pytest.raises(UnsupportedObstoreConfigError, match="obstore-compatible Zarr store"):
-            _obstore.classify_zarr_store(arr.store_path)
+        assert ShardCodecSpec.from_array(arr) is None
 
     def test_non_fixed_index_size_is_rejected(
         self,
@@ -361,10 +357,10 @@ class TestShardColumnStoreAgnostic:
         assert planned is not None
         assert planned.metadata == strict_arr.metadata
         caplog.clear()
-        with patch.object(_shard_layout, "open_store") as open_store:
+        with patch.object(_shard_layout, "get_obstore") as get_obstore:
             with pytest.raises(IneligibleShardLayoutError, match="read_missing_chunks"):
                 ShardLayout.open(strict_arr, planned.geometry, read_only=True)
-            open_store.assert_not_called()
+            get_obstore.assert_not_called()
         assert not caplog.messages
 
     def test_write_after_flush_or_abort_raises(self) -> None:

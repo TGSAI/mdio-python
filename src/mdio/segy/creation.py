@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from xarray.core.types import T_Chunks
     from zarr import Group as zarr_Group
 
+    from mdio.api.io import MDIOStore
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +182,7 @@ def prepare_segy_file_headers(
 
 def mdio_spec_to_segy(
     segy_spec: SegySpec,
-    input_path: UPath,
+    input_path: MDIOStore,
     output_path: UPath,
     new_chunks: T_Chunks = None,
 ) -> tuple[xr.Dataset, SegyFactory]:

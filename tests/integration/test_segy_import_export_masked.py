@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import fsspec
 import numpy as np
@@ -23,6 +24,7 @@ from segy.schema import HeaderSpec
 from segy.schema import SegySpec
 from segy.schema import TraceSpec
 from segy.standards import get_segy_standard
+from upath import UPath
 
 from mdio import mdio_to_segy
 from mdio.api.io import open_mdio
@@ -747,12 +749,16 @@ def _write_shuffled_masked_3d_segy(segy_path: Path, spec: SegySpec) -> NDArray[n
     return perm
 
 
+@pytest.mark.parametrize("native_store", [False, True])
 def test_sharded_segy_ingestion_matches_traditional(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    native_store: bool,
 ) -> None:
     """Sharded SEG-Y ingestion matches traditional amplitudes, headers, mask, and same-chunk stats."""
-    pytest.importorskip("obstore")
+    obstore = pytest.importorskip("obstore")
 
     spec = get_segy_standard(1.0)
     segy_path = tmp_path / "masked_3d.sgy"
@@ -760,6 +766,12 @@ def test_sharded_segy_ingestion_matches_traditional(
 
     trad_mdio = tmp_path / "trad.mdio"
     sharded_mdio = tmp_path / "sharded.mdio"
+    target = UPath(sharded_mdio)
+    if native_store:
+        # Exercise cloud dispatch and worker serialization offline using a disk-backed native store.
+        target = UPath("s3://bucket/sharded.mdio", region="us-west-2")
+        native = obstore.store.LocalStore(prefix=sharded_mdio, mkdir=True)
+        monkeypatch.setattr(obstore.store, "from_url", Mock(return_value=native))
 
     trad_template = TemplateRegistry().get("PostStack3DTime")
     trad_template.full_chunk_shape = (12, 12, 16)
@@ -779,7 +791,7 @@ def test_sharded_segy_ingestion_matches_traditional(
         segy_to_mdio(
             segy_spec=spec,
             input_path=segy_path,
-            output_path=sharded_mdio,
+            output_path=target,
             mdio_template=sharded_template,
             overwrite=True,
             client="obstore",
@@ -805,7 +817,8 @@ def test_sharded_segy_ingestion_matches_traditional(
         exported = tmp_path / f"roundtrip_{tag}.sgy"
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="mdio.segy"):
-            mdio_to_segy(segy_spec=spec, input_path=sharded_mdio, output_path=exported, client=client)
+            source = target if client == "obstore" else sharded_mdio
+            mdio_to_segy(segy_spec=spec, input_path=source, output_path=exported, client=client)
         if client == "obstore" and hasattr(os, "pwrite"):
             assert "falling back to standard" not in caplog.text
         orig_sgy = SegyFileWrapper(segy_path, spec=spec)

@@ -569,7 +569,7 @@ class TestShardedExportFallbacks:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Unsharded MDIO warns and falls back cleanly to fsspec on both ingest and export."""
+        """Unsharded MDIO warns and falls back to standard Zarr writes and Dask export."""
         spec = _make_spec(_3D_FIELDS)
         with caplog.at_level(logging.WARNING, logger="mdio.segy._obstore"):
             src_sgy, mdio_dir = _build_mdio(
@@ -594,13 +594,13 @@ class TestShardedExportFallbacks:
         assert _sha256(out_sgy) == _sha256(src_sgy)
 
     @_REQUIRES_OBSTORE
-    def test_no_pwrite_routes_obstore_export_to_fsspec_fallback(
+    def test_no_pwrite_routes_obstore_export_to_dask_fallback(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Without os.pwrite (e.g. Windows), client='obstore' warns and falls back to fsspec/Dask."""
+        """Without os.pwrite (e.g. Windows), client='obstore' warns and falls back to Dask."""
         spec = _make_spec(_3D_FIELDS)
         src_sgy, mdio_dir = _build_mdio(
             tmp_path,

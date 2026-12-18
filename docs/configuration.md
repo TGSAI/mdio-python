@@ -93,7 +93,7 @@ named directories on separate local disks do not work.
 
 ### Experimental sharded I/O
 
-Install `multidimio[sharding]` (also `cloud` for cloud filesystems). To use a
+Install `multidimio[sharding]` (also `cloud` for fsspec cloud access). To use a
 built-in template's suggested inner chunk and shard shapes, pass `sharded=True`
 to `get_template()` (or call `template.use_sharded_layout()` on a direct template
 instance), or set `full_chunk_shape` and `full_shard_shape` manually before
@@ -138,13 +138,16 @@ Single-worker runs, interactive sessions, and daemon workers run sequentially in
 Forking after `obstore` is loaded is unsupported — always use `spawn` when creating your own
 worker processes.
 
-The direct reader reuses a store per worker. It reads exact byte ranges, bypassing
-fsspec file caching. S3 connection and read timeouts map to obstore connection and
-request timeouts; retries use obstore's backoff policy. In S3 `config_kwargs.retries`,
-`max_attempts` counts retries and `total_max_attempts` includes the initial request
-and takes precedence. Disabled timeouts, `max_pool_connections` and GCS `cloud`
-or `cache` credentials cannot be translated faithfully and trigger a warning and
-fallback to fsspec. Check for fallback warnings when timing runs.
+Use the selected backend's own `UPath` options. For example, for anonymous S3
+reads, use `UPath("s3://bucket/input.sgy", anon=True)` with the default fsspec
+backend or `UPath("s3://bucket/input.sgy", skip_signature=True)` with
+`client="obstore"`. MDIO does not translate options or merge `FSSPEC_*` defaults
+into obstore. `SEGY_STORAGE_OPTIONS` applies only to the SEG-Y input and must
+also match the selected backend.
+
+With `client="obstore"`, cloud MDIO metadata and shards use the same native
+store. An ineligible layout falls back to standard Zarr writes or Dask export
+without switching storage backends. Invalid backend options surface as errors.
 
 Direct export requires POSIX `pwrite`. Windows and strict Zarr
 missing-chunk reads (`array.read_missing_chunks=False`) use the standard exporter.

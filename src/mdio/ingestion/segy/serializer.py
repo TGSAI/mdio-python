@@ -14,8 +14,7 @@ from mdio.ingestion.segy.coordinates import populate_coordinates
 from mdio.ingestion.segy.file_headers import add_segy_file_headers
 
 if TYPE_CHECKING:
-    from upath import UPath
-
+    from mdio.api.io import MDIOStore
     from mdio.builder.schemas.v1.dataset import Dataset
     from mdio.core.grid import Grid
     from mdio.ingestion.schema import ResolvedSchema
@@ -52,7 +51,7 @@ def stage_mdio(
     grid: Grid,
     non_dim_coords: dict[str, np.ndarray],
     file_info: SegyFileInfo,
-    output_path: UPath,
+    output_path: MDIOStore,
 ) -> None:
     """Stage the MDIO arrays, coordinates, file headers and mask before bulk trace ingestion.
 
@@ -61,7 +60,7 @@ def stage_mdio(
         grid: The built ingestion grid.
         non_dim_coords: Non-dimension coordinate arrays extracted from trace headers.
         file_info: Metadata info of the SEG-Y file.
-        output_path: Universal output path for writing.
+        output_path: Output path or native Zarr store for writing.
     """
     # 1. Convert to xarray dataset
     xr_dataset = to_xarray_dataset(mdio_ds=mdio_ds)
