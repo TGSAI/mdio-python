@@ -213,11 +213,27 @@ class TestResolveSegyInputSettings:
         assert settings.storage_options == {"anon": True}
 
     @pytest.mark.parametrize(
+        ("protocol", "filename"),
+        [
+            (None, "file#1?.sgy"),
+            ("file", "file#1?.sgy"),
+            ("local", "file.sgy"),
+        ],
+    )
+    def test_resolves_local_obstore_inputs(self, tmp_path: Path, protocol: str | None, filename: str) -> None:
+        """Local paths and file/local URIs strip the scheme without escaping literal filenames."""
+        local_file = tmp_path / filename
+        expected_url = local_file.as_posix()
+        input_path = UPath(local_file) if protocol is None else UPath(f"{protocol}:///{expected_url.lstrip('/')}")
+
+        url, settings = pipeline._resolve_segy_input_settings(input_path, use_obstore=True)
+        assert url == expected_url
+        assert settings.storage_backend == "obstore"
+        assert settings.storage_options == {}
+
+    @pytest.mark.parametrize(
         ("input_path", "expected_url", "expected_options"),
         [
-            (UPath("/data/dir/file#1?.sgy"), "/data/dir/file#1?.sgy", {}),
-            (UPath("file:///data/dir/file#1?.sgy"), "/data/dir/file#1?.sgy", {}),
-            (UPath("local:///data/dir/file.sgy"), "/data/dir/file.sgy", {}),
             (
                 UPath("s3://bucket/dir/file#1?.sgy", skip_signature=True, region="us-west-2"),
                 "s3://bucket/dir/file%231%3F.sgy",
@@ -235,13 +251,13 @@ class TestResolveSegyInputSettings:
             ),
         ],
     )
-    def test_resolves_local_and_cloud_obstore_inputs(
+    def test_resolves_cloud_obstore_inputs(
         self,
         input_path: UPath,
         expected_url: str,
         expected_options: dict[str, object],
     ) -> None:
-        """Local and cloud inputs retain native options and literal object keys."""
+        """Cloud inputs retain native options and percent-encode reserved object-key characters."""
         url, settings = pipeline._resolve_segy_input_settings(input_path, use_obstore=True)
         assert url == expected_url
         assert settings.storage_backend == "obstore"
