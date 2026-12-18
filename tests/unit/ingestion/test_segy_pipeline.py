@@ -253,11 +253,6 @@ class TestResolveSegyInputSettings:
         "input_path",
         [
             UPath("/data/in.sgy", custom_opt="super-secret"),
-            UPath("s3://bucket/"),
-            UPath("s3://bucket/dir//file.sgy"),
-            UPath("s3://bucket/dir/./file.sgy"),
-            UPath("s3://bucket/dir/../file.sgy"),
-            UPath("s3://user:super-secret@bucket/"),
             UPath("s3://bucket/in.sgy", profile="super-secret"),
             UPath("memory://bucket/in.sgy"),
             UPath("http://example.com/in.sgy"),
@@ -269,7 +264,7 @@ class TestResolveSegyInputSettings:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Unsupported inputs warn without exposing option values or userinfo and preserve explicit fsspec settings."""
+        """Unsupported inputs warn without exposing option values and preserve explicit fsspec settings."""
         pytest.importorskip("obstore")
         monkeypatch.setenv("SEGY_STORAGE_BACKEND", "obstore")
         with caplog.at_level("WARNING", logger="mdio.ingestion.segy.pipeline"):

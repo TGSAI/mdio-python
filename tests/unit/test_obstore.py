@@ -56,35 +56,6 @@ def test_client_kwargs_none_and_precedence() -> None:
     assert store_options("s3", options) == {"region": "us-west-2"}
 
 
-@pytest.mark.parametrize(
-    "bad_path",
-    [
-        "bucket",
-        "bucket/",
-        "bucket/dir/",
-        "bucket//file.sgy",
-        "bucket/dir//file.sgy",
-        "bucket/dir/./file.sgy",
-        "bucket/dir/../file.sgy",
-        "bucket/.",
-        "bucket/..",
-        "/input.sgy",
-        "input.sgy",
-        "",
-        "user:super-secret@bucket/",
-    ],
-)
-def test_malformed_remote_object_path_rejected_without_pinning_pid(
-    bad_path: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Malformed remote SEG-Y paths fail validation before pinning _OBSTORE_PID and without leaking URLs."""
-    monkeypatch.setattr(_obstore, "_OBSTORE_PID", None)
-    with pytest.raises(UnsupportedObstoreConfigError, match="bucket/container") as exc_info:
-        _obstore._build_remote_store_spec("s3", bad_path, {}, require_object_key=True)
-    assert "super-secret" not in str(exc_info.value)
-    assert _obstore._OBSTORE_PID is None
-
-
 def test_fsspec_config_defaults_merged_with_explicit_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     """``FSSPEC_*`` config defaults are preserved and overridden by explicit ``storage_options``."""
     monkeypatch.setenv("FSSPEC_S3_ENDPOINT_URL", "http://localhost:9000")
@@ -260,5 +231,5 @@ def test_unsupported_options_rejected_without_leaking_values(
         _obstore._classify_fsspec_store(fs, "bucket")
     assert "custom" not in str(zarr_exc.value)
     with pytest.raises(UnsupportedObstoreConfigError, match=reason) as segy_exc:
-        _obstore._build_remote_store_spec(protocol, "bucket/input.sgy", options, require_object_key=True)
+        _obstore._build_remote_store_spec(protocol, "bucket/input.sgy", options)
     assert "custom" not in str(segy_exc.value)

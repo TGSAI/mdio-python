@@ -260,23 +260,15 @@ def _build_remote_store_spec(
     path: str,
     options: object,
     *,
-    require_object_key: bool = False,
     merge_fsspec_config: bool = False,
 ) -> _RemoteStore:
-    """Canonicalize protocol, validate/quote the remote path, and translate fsspec options."""
+    """Canonicalize protocol, quote the remote path, and translate fsspec options."""
     scheme = _canonical_cloud_scheme(raw_protocol)
-    stripped = path.lstrip("/")
-    if require_object_key:
-        bucket, sep, key = stripped.partition("/")
-        segments = key.split("/")
-        if bucket in ("", ".", "..") or not sep or any(seg in ("", ".", "..") for seg in segments):
-            msg = "Remote obstore SEG-Y input requires a bucket/container and normalized object key."
-            raise UnsupportedObstoreConfigError(msg)
     if not isinstance(options, Mapping):
         msg = f"Cannot determine storage options for {scheme} filesystem."
         raise UnsupportedObstoreConfigError(msg)
     effective_options = _merge_fsspec_config(scheme, options) if merge_fsspec_config else dict(options)
-    return _RemoteStore(f"{scheme}://{quote(stripped, safe='/:@')}", store_options(scheme, effective_options))
+    return _RemoteStore(f"{scheme}://{quote(path.lstrip('/'), safe='/:@')}", store_options(scheme, effective_options))
 
 
 def _classify_fsspec_store(fs: AbstractFileSystem, path: str) -> StoreSpec:
@@ -334,7 +326,6 @@ def resolve_segy_obstore_input(
         protocol,
         input_path.path,
         raw_options,
-        require_object_key=True,
         merge_fsspec_config=True,
     )
     return remote.url, remote.options
