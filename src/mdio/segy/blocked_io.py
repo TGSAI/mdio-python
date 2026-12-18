@@ -22,7 +22,6 @@ from mdio.constants import ZarrFormat
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
 from mdio.core.indexing import chunk_count
-from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import PoolJob
 from mdio.segy._pool import PoolPlan
@@ -39,6 +38,7 @@ from mdio.segy._workers import run_trace_task
 from mdio.segy.creation import SegyPartRecord
 from mdio.segy.creation import concat_files
 from mdio.segy.creation import serialize_to_segy_stack
+from mdio.segy.file import SegyFileWrapper
 from mdio.segy.utilities import find_trailing_ones_index
 
 if TYPE_CHECKING:
@@ -62,38 +62,40 @@ class _IngestPlan:
     direct_write_layout: ShardGeometry | None
 
 
-def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generic]) -> int:
-    """Estimate peak resident bytes of a worker writing a full dense shard through Zarr."""
-    n_samples = int(worker_block[-1])
-    trace_bytes = n_samples * dtype.itemsize + TRACE_HEADER_BYTES
-    region_traces = int(np.prod(worker_block[:-1], dtype=np.int64))
-    region_data_bytes = region_traces * n_samples * dtype.itemsize
-    fetch_window_bytes = min(region_traces * trace_bytes, FETCH_BATCH_BYTES)
-    # In-place fetch_traces buffer + bounded cat_ranges window + dense Zarr write (~2x).
-    return WORKER_BASE_BYTES + region_traces * trace_bytes + fetch_window_bytes + 2 * region_data_bytes
+def _trace_read_bytes(traces: int, sample_bytes: int, trace_header_bytes: int) -> int:
+    """Budget the in-place trace buffer and bounded read window."""
+    size = traces * (sample_bytes + trace_header_bytes)
+    return size + min(size, FETCH_BATCH_BYTES)
 
 
-def _direct_shard_worker_bytes(spec: ShardCodecSpec, worker_block: tuple[int, ...]) -> int:
-    """Estimate peak resident bytes of one worker streaming a spatial shard column."""
-    n_samples = int(worker_block[-1])
-    trace_bytes = n_samples * spec.dtype.itemsize + TRACE_HEADER_BYTES
+def _dense_worker_bytes(worker_block: tuple[int, ...], dtype: np.dtype[np.generic], trace_header_bytes: int) -> int:
+    """Budget dense trace reads and Zarr writes, excluding shared region header buffers."""
+    sample_bytes = worker_block[-1] * dtype.itemsize
     region_traces = prod(worker_block[:-1])
+    read_bytes = _trace_read_bytes(region_traces, sample_bytes, trace_header_bytes)
+    return WORKER_BASE_BYTES + read_bytes + 2 * region_traces * sample_bytes
+
+
+def _direct_shard_worker_bytes(spec: ShardCodecSpec, worker_block: tuple[int, ...], trace_header_bytes: int) -> int:
+    """Budget streaming trace reads and shard writes, excluding shared region header buffers."""
+    n_samples = worker_block[-1]
     column_traces = prod(min(c, b) for c, b in zip(spec.chunk_shape[:-1], worker_block[:-1], strict=True))
     chunk_bytes = prod(spec.chunk_shape) * spec.dtype.itemsize
     n_time_shards = spec.num_time_shards(n_samples)
     # Raw and encoded indices coexist at flush for each time shard in the column.
     index_bytes = n_time_shards * (spec.raw_index_bytes + spec.expected_index_size)
-    header_bytes = 2 * region_traces * TRACE_HEADER_BYTES
-    read_bytes = column_traces * trace_bytes + min(column_traces * trace_bytes, FETCH_BATCH_BYTES)
+    read_bytes = _trace_read_bytes(column_traces, n_samples * spec.dtype.itemsize, trace_header_bytes)
     # The reusable chunk and its encoded result can both be live while a writer is blocked.
     writer_bytes = ShardColumn.stream_buffer_bytes(n_time_shards) + index_bytes + 2 * chunk_bytes
-    return WORKER_BASE_BYTES + writer_bytes + header_bytes + read_bytes
+    return WORKER_BASE_BYTES + writer_bytes + read_bytes
 
 
-def _plan_ingest(
+def _plan_ingest(  # noqa: PLR0913
     data_array: zarr_Array[Any],
     import_cpus: int,
     *,
+    trace_header_bytes: int,
+    buffered_header_bytes: int = 0,
     direct_shard_writes: bool = False,
     grid_map_bytes: int = 0,
 ) -> _IngestPlan:
@@ -107,9 +109,11 @@ def _plan_ingest(
     effective_block = tuple(min(b, s) for b, s in zip(worker_chunks, data_array.shape, strict=True))
     spec = ShardCodecSpec.from_array(data_array) if direct_shard_writes else None
     if spec is not None:
-        worker_bytes = _direct_shard_worker_bytes(spec, effective_block)
+        worker_bytes = _direct_shard_worker_bytes(spec, effective_block, trace_header_bytes)
     else:
-        worker_bytes = _dense_worker_bytes(effective_block, data_array.dtype)
+        worker_bytes = _dense_worker_bytes(effective_block, data_array.dtype, trace_header_bytes)
+    # Both paths buffer the staged header arrays for the entire spatial region.
+    worker_bytes += prod(effective_block[:-1]) * buffered_header_bytes
     num_workers = memory_bounded_worker_count(
         requested_workers,
         worker_bytes + grid_map_bytes,
@@ -176,9 +180,17 @@ def to_zarr(
         use_consolidated=use_consolidated,
     )
     data_array = zarr_group.get_array(data_variable_name)
+    segy_spec = segy_file_kwargs["spec"] or SegyFileWrapper(**segy_file_kwargs).spec
+    buffered_header_bytes = sum(
+        header.dtype.itemsize
+        for name in ("headers", "raw_headers")
+        if isinstance(header := zarr_group.get(name), zarr.Array)
+    )
     plan = _plan_ingest(
         data_array,
         settings.import_cpus,
+        trace_header_bytes=segy_spec.trace.header.itemsize,
+        buffered_header_bytes=buffered_header_bytes,
         direct_shard_writes=direct_shard_writes,
         grid_map_bytes=grid_map.nbytes_stored(),
     )

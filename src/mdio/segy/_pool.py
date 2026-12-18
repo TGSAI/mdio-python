@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 
 # Memory estimation constants for bounding sharded worker concurrency against host RAM.
 WORKER_BASE_BYTES = 256 * 1024**2
-TRACE_HEADER_BYTES = 240
 WORKER_MEMORY_TOTAL_FRACTION = 0.75
 WORKER_MEMORY_AVAILABLE_FRACTION = 0.9
 # Cap per-worker C-Blosc thread count when spare CPU cores are assigned to RAM-throttled workers.

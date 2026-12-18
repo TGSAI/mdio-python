@@ -14,6 +14,7 @@ import pytest
 import zarr
 from numpy.testing import assert_array_equal
 from segy.config import SegyFileSettings
+from segy.standards import get_segy_standard
 from upath import UPath
 from zarr.codecs import BloscCodec
 from zarr.codecs import BytesCodec
@@ -575,6 +576,8 @@ class TestShardColumnStreaming:
 class TestIngestPlanning:
     """Ingest worker planning and host RAM capping."""
 
+    header_bytes = get_segy_standard(1).trace.header.itemsize
+
     def test_plan_ingest_unsharded_vs_sharded(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """``_plan_ingest`` chooses block vs shard units, tiling, and RAM-capped worker counts."""
         monkeypatch.setattr(
@@ -589,7 +592,7 @@ class TestIngestPlanning:
             dtype=np.float32,
             zarr_format=3,
         )
-        plan_unsharded = blocked_io._plan_ingest(unsharded, import_cpus=8)
+        plan_unsharded = blocked_io._plan_ingest(unsharded, import_cpus=8, trace_header_bytes=self.header_bytes)
         assert plan_unsharded.worker_chunks == (8, 8, 32)
         assert plan_unsharded.pool.total == 4
         assert plan_unsharded.pool.num_workers == 4
@@ -605,14 +608,16 @@ class TestIngestPlanning:
             zarr_format=3,
         )
         # By default sharded writes stay on standard fsspec/Zarr.
-        plan_sharded_default = blocked_io._plan_ingest(sharded, import_cpus=8)
+        plan_sharded_default = blocked_io._plan_ingest(sharded, import_cpus=8, trace_header_bytes=self.header_bytes)
         assert plan_sharded_default.worker_chunks == (8, 8, 32)
         assert plan_sharded_default.pool.total == 4
         assert plan_sharded_default.pool.num_workers == 4
         assert plan_sharded_default.pool.unit == "shard"
         assert plan_sharded_default.direct_write_layout is None
 
-        plan_sharded_obstore = blocked_io._plan_ingest(sharded, import_cpus=8, direct_shard_writes=True)
+        plan_sharded_obstore = blocked_io._plan_ingest(
+            sharded, import_cpus=8, trace_header_bytes=self.header_bytes, direct_shard_writes=True
+        )
         assert plan_sharded_obstore.pool.unit == "shard"
         assert plan_sharded_obstore.direct_write_layout == ShardGeometry(
             (16, 16, 32), (4, 4, 8), (8, 8, 16), np.dtype("float32")
@@ -621,7 +626,11 @@ class TestIngestPlanning:
         monkeypatch.setattr(blocked_io, "virtual_memory", lambda: SimpleNamespace(total=2**31, available=2**31))
         for array in (unsharded, sharded):
             plan = blocked_io._plan_ingest(
-                array, import_cpus=8, grid_map_bytes=512 * 1024**2, direct_shard_writes=array is sharded
+                array,
+                import_cpus=8,
+                trace_header_bytes=self.header_bytes,
+                grid_map_bytes=512 * 1024**2,
+                direct_shard_writes=array is sharded,
             )
             assert plan.pool.num_workers == 1
 
@@ -639,7 +648,9 @@ class TestIngestPlanning:
             zarr_format=3,
         )
         with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_layout"):
-            plan_unsupported = blocked_io._plan_ingest(unsupported, import_cpus=4, direct_shard_writes=True)
+            plan_unsupported = blocked_io._plan_ingest(
+                unsupported, import_cpus=4, trace_header_bytes=self.header_bytes, direct_shard_writes=True
+            )
         assert plan_unsupported.direct_write_layout is None
         assert "obstore-compatible Zarr store" in caplog.text
         assert "falling back to standard Zarr writes" in caplog.text
@@ -666,9 +677,20 @@ class TestIngestPlanning:
         """High per-worker memory caps requested workers against available RAM."""
         memory = SimpleNamespace(total=4 * 1024**3, available=2 * 1024**3)
         spec = self._make_spec((128, 128, 128), (256, 256, 256))
-        worker_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(256, 256, 1000))
+        worker_bytes = blocked_io._direct_shard_worker_bytes(spec, (256, 256, 1000), self.header_bytes)
         bounded = memory_bounded_worker_count(16, worker_bytes, memory=memory, label="sharded import")
         assert 1 <= bounded < 16
+
+    def test_trace_header_width_scales_with_read_batch(self) -> None:
+        """Both the trace buffer and the uncapped read window include each header."""
+        spec = self._make_spec((2, 2, 4), (4, 4, 8))
+        block = spec.shard_shape
+        width = self.header_bytes
+        dense = blocked_io._dense_worker_bytes(block, spec.dtype, width)
+        streaming = blocked_io._direct_shard_worker_bytes(spec, block, width)
+
+        assert blocked_io._dense_worker_bytes(block, spec.dtype, 2 * width) - dense == 2 * 16 * width
+        assert blocked_io._direct_shard_worker_bytes(spec, block, 2 * width) - streaming == 2 * 4 * width
 
     def test_returns_at_least_one_worker_even_if_budget_tiny(self) -> None:
         """Even under extreme memory pressure, at least one worker runs."""
@@ -678,20 +700,22 @@ class TestIngestPlanning:
     def test_direct_shard_worker_bytes_fits_streaming_budget(self) -> None:
         """Streaming per-worker memory is bounded by part buffers and fits 16 workers on 32 GiB RAM."""
         spec = self._make_spec((128, 128, 128), (256, 256, 256))
-        worker_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(256, 256, 3601))
-        dense_bytes = blocked_io._dense_worker_bytes((256, 256, 3601), np.dtype("float32"))
+        worker_bytes = blocked_io._direct_shard_worker_bytes(spec, (256, 256, 3601), self.header_bytes)
+        dense_bytes = blocked_io._dense_worker_bytes((256, 256, 3601), spec.dtype, self.header_bytes)
         assert worker_bytes < dense_bytes // 3
         assert 16 * worker_bytes <= int(32 * 1024**3 * WORKER_MEMORY_TOTAL_FRACTION)
 
         # Same traces and index entries, but one writer instead of 15.
         single_writer_spec = self._make_spec((128, 128, 128), (256, 256, 15 * 256))
-        single_writer_bytes = blocked_io._direct_shard_worker_bytes(single_writer_spec, worker_block=(256, 256, 3601))
+        single_writer_bytes = blocked_io._direct_shard_worker_bytes(
+            single_writer_spec, (256, 256, 3601), self.header_bytes
+        )
         multipart = _shard_writer.SHARD_STREAM_BUFFER_BYTES * (1 + _shard_writer.SHARD_WRITE_CONCURRENCY)
         assert worker_bytes - single_writer_bytes >= 14 * (multipart + _shard_writer.SHARD_PAYLOAD_BYTES)
 
         # Clamping spatial inner chunks to effective worker block prevents overestimating small datasets.
-        small_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(8, 8, 1000))
-        full_chunk_bytes = blocked_io._direct_shard_worker_bytes(spec, worker_block=(128, 128, 1000))
+        small_bytes = blocked_io._direct_shard_worker_bytes(spec, (8, 8, 1000), self.header_bytes)
+        full_chunk_bytes = blocked_io._direct_shard_worker_bytes(spec, (128, 128, 1000), self.header_bytes)
         assert small_bytes < full_chunk_bytes
 
     def test_blosc_threads_absorb_spare_cores_when_throttled(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -710,7 +734,7 @@ class TestIngestPlanning:
             "virtual_memory",
             lambda: SimpleNamespace(total=256 * 1024**3, available=200 * 1024**3),
         )
-        plan_small = blocked_io._plan_ingest(sharded, import_cpus=16)
+        plan_small = blocked_io._plan_ingest(sharded, import_cpus=16, trace_header_bytes=self.header_bytes)
         assert plan_small.pool.num_workers == 4
         assert plan_small.pool.blosc_threads == 4
 
@@ -720,7 +744,7 @@ class TestIngestPlanning:
             "virtual_memory",
             lambda: SimpleNamespace(total=512 * 1024**2, available=256 * 1024**2),
         )
-        plan_tight = blocked_io._plan_ingest(sharded, import_cpus=16)
+        plan_tight = blocked_io._plan_ingest(sharded, import_cpus=16, trace_header_bytes=self.header_bytes)
         assert plan_tight.pool.num_workers == 1
         assert plan_tight.pool.blosc_threads == MAX_BLOSC_THREADS_PER_WORKER
 
@@ -864,7 +888,7 @@ class TestIngestPlanning:
             blocked_io.to_zarr(
                 segy_file_kwargs={
                     "url": "input.sgy",
-                    "spec": None,
+                    "spec": get_segy_standard(1),
                     "settings": SegyFileSettings(storage_backend="obstore"),
                     "header_overrides": None,
                 },

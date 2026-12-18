@@ -163,10 +163,19 @@ class TestExportPlanning:
         codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
         assert codec_spec is not None
 
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        trace.data.format = ScalarType.INT16
+        header_bytes = trace.header.itemsize
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=header_bytes)
+        trace.header.item_size = 2 * header_bytes
+        wider = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=header_bytes)
+        assert wider - worker_bytes == np.prod(arr.chunks[:-1]) * header_bytes
+
         fake_mem = SimpleNamespace(total=2 * 1024**3, available=2 * 1024**3)
         planner = _ShardTaskPlanner(np.ones((8, 8), dtype=bool), None, (1, 1))
         with patch.object(_shard_exporter, "virtual_memory", return_value=fake_mem):
-            plan, tasks = _plan_export(codec_spec, arr.shape, tasks=planner, export_cpus=32, trace_byte_size=8240)
+            plan, tasks = _plan_export(tasks=planner, export_cpus=32, worker_bytes=worker_bytes)
         assert 1 <= plan.num_workers < 32
         assert plan.blosc_threads is not None
         assert plan.blosc_threads >= 1
@@ -186,7 +195,9 @@ class TestExportPlanning:
         )
         codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
         assert codec_spec is not None
-        worker_bytes = _export_worker_bytes(codec_spec, arr.shape, trace_byte_size=4096 * 4 + 240)
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=trace.header.itemsize)
         # 32 time shards x 32 MiB decoded indices = 1 GiB plus bounded in-flight index fetches.
         assert worker_bytes >= 1024**3 + 256 * 1024**2
 

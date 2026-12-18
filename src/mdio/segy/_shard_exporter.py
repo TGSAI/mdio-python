@@ -33,7 +33,6 @@ from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
 from mdio.segy._export_plan import _ShardTaskPlanner
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
-from mdio.segy._pool import TRACE_HEADER_BYTES
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import PoolJob
 from mdio.segy._pool import PoolPlan
@@ -56,6 +55,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from segy.factory import SegyFactory
     from segy.schema import SegySpec
+    from segy.schema import TraceSpec
     from zarr import Array as zarr_Array
     from zarr import Group as zarr_Group
     from zarr.storage import ObjectStore as ZarrObjectStore
@@ -68,8 +68,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNSUPPORTED_CF_ATTR_KEYS = ("scale_factor", "add_offset", "missing_value")
-_BASE64_F32_BYTES = 4
-_BASE64_F64_BYTES = 8
+_FILL_FLOATS = (struct.Struct("<f"), struct.Struct("<d"))
 # Fetch headers per live inner block instead of the full shard bounding box when live block fill
 # density falls below 50%, avoiding read amplification on sparse selection masks.
 _SPARSE_HEADER_BBOX_RATIO = 0.5
@@ -88,9 +87,9 @@ def _is_nan_fill_value(value: object) -> bool:
             raw = base64.b64decode(value, validate=True)
         except (ValueError, TypeError):
             return False
-        if len(raw) in (_BASE64_F32_BYTES, _BASE64_F64_BYTES):
-            fmt = "<f" if len(raw) == _BASE64_F32_BYTES else "<d"
-            return math.isnan(struct.unpack(fmt, raw)[0])
+        for fmt in _FILL_FLOATS:
+            if len(raw) == fmt.size:
+                return math.isnan(fmt.unpack(raw)[0])
     return False
 
 
@@ -131,20 +130,20 @@ class _ExportWorkerState:
 
 def _export_worker_bytes(
     spec: ShardCodecSpec,
-    array_shape: tuple[int, ...],
+    trace: TraceSpec,
     *,
-    trace_byte_size: int,
+    buffered_header_bytes: int,
 ) -> int:
     """Estimate peak resident bytes of one streaming sharded export worker."""
-    n_samples = int(array_shape[-1])
-    spatial_shape = tuple(int(s) for s in array_shape[:-1])
-    raw_trace_bytes = n_samples * spec.dtype.itemsize + TRACE_HEADER_BYTES
-    trace_bytes = max(raw_trace_bytes, trace_byte_size)
+    n_samples = spec.metadata.shape[-1]
+    spatial_shape = spec.metadata.shape[:-1]
+    raw_trace_bytes = n_samples * spec.dtype.itemsize + trace.header.itemsize
+    trace_bytes = max(raw_trace_bytes, trace.itemsize)
     eff_shard = tuple(min(s, n) for s, n in zip(spec.shard_shape[:-1], spatial_shape, strict=True))
     eff_chunk = tuple(min(c, n) for c, n in zip(spec.chunk_shape[:-1], spatial_shape, strict=True))
     shard_traces = math.prod(eff_shard)
     block_traces = math.prod(eff_chunk)
-    header_region_bytes = 2 * shard_traces * TRACE_HEADER_BYTES
+    header_region_bytes = shard_traces * buffered_header_bytes
     index_bytes = column_index_bytes(spec, n_samples)
     # Edge chunks still decode at the full, padded Zarr shape. Budget both sets of
     # encoded ranges at raw size alongside the trace buffer and one decoded chunk.
@@ -155,12 +154,10 @@ def _export_worker_bytes(
 
 
 def _plan_export(
-    spec: ShardCodecSpec,
-    array_shape: tuple[int, ...],
     tasks: Iterable[_ShardExportTask],
     export_cpus: int,
     *,
-    trace_byte_size: int,
+    worker_bytes: int,
 ) -> tuple[PoolPlan, Iterator[_ShardExportTask]]:
     """Size the pool and look ahead at most one task beyond its RAM-bounded capacity."""
     remaining = iter(tasks)
@@ -168,7 +165,6 @@ def _plan_export(
     if first is None:
         msg = "No traces will be written out. Live mask is empty."
         raise ValueError(msg)
-    worker_bytes = _export_worker_bytes(spec, array_shape, trace_byte_size=trace_byte_size)
     capacity = memory_bounded_worker_count(
         export_cpus,
         worker_bytes,
@@ -446,14 +442,15 @@ def try_export_sharded_to_segy(
         raise ValueError(msg)
     planner = _ShardTaskPlanner(trace_mask, selection_mask, codec_spec.shard_shape[:-1])
     base_offset = len(file_header)
-    trace_byte_size = int(factory.spec.trace.itemsize)
-    plan, tasks = _plan_export(
+    trace = factory.spec.trace
+    trace_byte_size = trace.itemsize
+    # The stored and projected headers can coexist during field projection.
+    worker_bytes = _export_worker_bytes(
         codec_spec,
-        data_array.shape,
-        planner,
-        MDIOSettings().export_cpus,
-        trace_byte_size=trace_byte_size,
+        trace,
+        buffered_header_bytes=header_array.dtype.itemsize + header_dtype.itemsize,
     )
+    plan, tasks = _plan_export(planner, MDIOSettings().export_cpus, worker_bytes=worker_bytes)
 
     output_path.write_bytes(file_header)
     worker_config = _ExportWorkerConfig(

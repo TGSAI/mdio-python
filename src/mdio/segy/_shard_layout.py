@@ -24,13 +24,11 @@ from mdio.segy._obstore import require_obstore
 # incompatible future Zarr release cleanly disables direct shard I/O without breaking imports.
 try:
     from zarr.codecs.sharding import ShardingCodec
-    from zarr.core.array_spec import ArrayConfig
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import default_buffer_prototype
     from zarr.core.chunk_utils import ChunkTransform
     from zarr.core.chunk_utils import encode_or_elide_chunk
     from zarr.core.chunk_utils import evolve_codecs
-    from zarr.core.dtype import UInt64
     from zarr.core.metadata import ArrayV3Metadata
 
     _ZARR_INTERNALS_AVAILABLE = True
@@ -44,8 +42,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Zarr v3 sharding_indexed sentinel for an absent inner chunk (offset = length = 2^64 - 1).
-_EMPTY_CHUNK_SENTINEL = np.uint64(np.iinfo(np.uint64).max)
 # Direct sharded I/O tiles at least one spatial axis plus the trailing vertical/sample axis.
 _MIN_SHARD_NDIM = 2
 
@@ -79,6 +75,7 @@ class ShardCodecSpec:
     index_spec: ArraySpec
     inner_transform: ChunkTransform
     index_transform: ChunkTransform
+    raw_index_bytes: int
     expected_index_size: int
 
     @classmethod
@@ -95,11 +92,6 @@ class ShardCodecSpec:
     def geometry(self) -> ShardGeometry:
         """Return only the planning fields, excluding process-local codecs and storage handles."""
         return ShardGeometry(self.metadata.shape, self.chunk_shape, self.shard_shape, self.dtype)
-
-    @property
-    def raw_index_bytes(self) -> int:
-        """Return the decoded size in bytes of one ``(*chunks_per_shard, 2)`` uint64 index table."""
-        return 16 * math.prod(self.chunks_per_shard)
 
     def num_time_shards(self, n_samples: int) -> int:
         """Return the number of shards covering ``n_samples`` along the trailing sample axis."""
@@ -169,16 +161,11 @@ def _build_codec_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ShardC
             config=data_array.config,
             prototype=prototype,
         )
-        index_spec = ArraySpec(
-            shape=(*chunks_per_shard, 2),
-            dtype=UInt64(endianness="little"),
-            fill_value=_EMPTY_CHUNK_SENTINEL,
-            config=ArrayConfig(order="C", write_empty_chunks=False),
-            prototype=prototype,
-        )
+        index_spec = codec._get_index_chunk_spec(chunks_per_shard)
+        raw_index_bytes = math.prod(index_spec.shape) * index_spec.dtype.to_native_dtype().itemsize
         inner_transform = ChunkTransform(codecs=evolve_codecs(codec.codecs, chunk_spec))
         index_transform = ChunkTransform(codecs=evolve_codecs(codec.index_codecs, index_spec))
-        expected_index_size = index_transform.compute_encoded_size(16 * math.prod(chunks_per_shard), index_spec)
+        expected_index_size = index_transform.compute_encoded_size(raw_index_bytes, index_spec)
     except (TypeError, AttributeError, NotImplementedError) as exc:
         msg = f"Direct shard assembly unavailable for {data_array.name!r} ({exc})"
         raise IneligibleShardLayoutError(msg) from exc
@@ -199,6 +186,7 @@ def _build_codec_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ShardC
         index_spec=index_spec,
         inner_transform=inner_transform,
         index_transform=index_transform,
+        raw_index_bytes=raw_index_bytes,
         expected_index_size=expected_index_size,
     )
 
@@ -232,7 +220,8 @@ class ShardLayout:
 
     def new_index_table(self) -> NDArray[np.uint64]:
         """Allocate an empty ``(*chunks_per_shard, 2)`` little-endian uint64 shard index table."""
-        return np.full((*self.spec.chunks_per_shard, 2), _EMPTY_CHUNK_SENTINEL, dtype="<u8", order="C")
+        index = self.spec.index_spec
+        return np.full(index.shape, index.fill_value, dtype=index.dtype.to_native_dtype(), order=index.config.order)
 
     def live_chunk_ranges(
         self,
@@ -248,7 +237,7 @@ class ShardLayout:
             sample = first_sample + depth * self.spec.chunk_shape[-1]
             if sample >= n_samples:
                 break
-            if offset != _EMPTY_CHUNK_SENTINEL and size:
+            if offset != self.spec.index_spec.fill_value and size:
                 samples.append(sample)
                 starts.append(int(offset))
                 ends.append(int(offset) + int(size))
