@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
+from functools import cache
+from importlib import import_module
 from importlib.util import find_spec
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import Protocol
 from typing import cast
 from urllib.parse import quote
 
@@ -21,9 +22,7 @@ from zarr.storage import ObjectStore as ZarrObjectStore
 
 from mdio.constants import OBSTORE_CLIENT
 from mdio.segy._async import storage_loop
-from mdio.segy._obstore_options import AZURE_SCHEMES
-from mdio.segy._obstore_options import GCS_SCHEMES
-from mdio.segy._obstore_options import S3_SCHEMES
+from mdio.segy._obstore_options import CLOUD_PROTOCOLS
 from mdio.segy._obstore_options import UnsupportedObstoreConfigError
 from mdio.segy._obstore_options import store_options
 
@@ -33,68 +32,15 @@ _OBSTORE_AVAILABLE: bool = find_spec("obstore") is not None
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Awaitable
-    from pathlib import Path
+    from types import ModuleType
 
     from fsspec import AbstractFileSystem
-    from obstore import AsyncWritableFile
-    from obstore import Bytes
-    from obstore import GetOptions
-    from obstore import GetResult
     from obstore.store import ObjectStore
     from upath import UPath
     from zarr.storage import StorePath
 
 
-class _StoreModule(Protocol):
-    def LocalStore(self, *, prefix: str | Path, mkdir: bool) -> ObjectStore: ...  # noqa: N802
-
-    def from_url(self, url: str, **options: object) -> ObjectStore: ...
-
-
-class _Exceptions(Protocol):
-    BaseError: type[Exception]
-    NotFoundError: type[Exception]
-
-
-class _ObstoreModule(Protocol):
-    """Typed subset of ``obstore`` functions used by MDIO's direct I/O modules."""
-
-    store: _StoreModule
-    exceptions: _Exceptions
-
-    def open_writer_async(
-        self,
-        store: ObjectStore,
-        path: str,
-        *,
-        buffer_size: int = ...,
-        max_concurrency: int = ...,
-    ) -> AsyncWritableFile: ...
-
-    def delete(self, store: ObjectStore, paths: str) -> None: ...
-
-    def get_async(
-        self,
-        store: ObjectStore,
-        path: str,
-        *,
-        options: GetOptions | None = ...,
-    ) -> Awaitable[GetResult]: ...
-
-    def get_ranges_async(
-        self,
-        store: ObjectStore,
-        path: str,
-        *,
-        starts: list[int],
-        ends: list[int],
-    ) -> Awaitable[list[Bytes]]: ...
-
-
 logger = logging.getLogger(__name__)
-
-_obstore_mod: _ObstoreModule | None = None
 
 
 def require_obstore() -> None:
@@ -111,20 +57,11 @@ def require_obstore() -> None:
     raise ImportError(msg)
 
 
-def get_obstore() -> _ObstoreModule:
+@cache
+def get_obstore() -> ModuleType:
     """Return the lazily imported ``obstore`` module."""
-    global _obstore_mod  # noqa: PLW0603
-    if _obstore_mod is None:
-        require_obstore()
-        _obstore_mod = cast("_ObstoreModule", importlib.import_module("obstore"))
-    return _obstore_mod
-
-
-def is_obstore_not_found(exc: BaseException) -> bool:
-    """Return True if ``exc`` is a missing-object error from Python or ``obstore``."""
-    if isinstance(exc, FileNotFoundError):
-        return True
-    return _obstore_mod is not None and isinstance(exc, _obstore_mod.exceptions.NotFoundError)
+    require_obstore()
+    return import_module("obstore")
 
 
 def warn_unsharded_obstore_fallback(operation: str, fallback: str) -> None:
@@ -152,59 +89,32 @@ def get_obstore_loop() -> asyncio.AbstractEventLoop:
     return storage_loop("obstore")
 
 
-_LOCAL_PROTOCOLS = frozenset({"", "file", "local"})
-_FSSPEC_CONF_PROTOCOLS: dict[str, tuple[str, ...]] = {
-    "file": ("file", "local"),
-    "s3": ("s3", "s3a"),
-    "gs": ("gs", "gcs"),
-    "abfs": ("abfs", "az", "abfss", "azure", "adl"),
-}
-
-
-def _protocols(raw_protocol: str | tuple[str, ...]) -> tuple[str, ...]:
-    if isinstance(raw_protocol, str):
-        return (raw_protocol.lower(),)
-    return tuple(proto.lower() for proto in raw_protocol)
-
-
-def _is_local_protocol(raw_protocol: str | tuple[str, ...]) -> bool:
-    return bool(_LOCAL_PROTOCOLS.intersection(_protocols(raw_protocol)))
+_PROTOCOLS = {"file": ("file", "local"), **CLOUD_PROTOCOLS}
 
 
 def _merge_fsspec_config(scheme: str, options: Mapping[str, Any]) -> dict[str, Any]:
     """Merge ``fsspec.config.conf`` defaults for ``scheme`` with explicit ``options`` winning."""
     merged: dict[str, Any] = {}
-    for proto in _FSSPEC_CONF_PROTOCOLS.get(scheme, (scheme,)):
+    for proto in _PROTOCOLS[scheme]:
         if isinstance(proto_conf := fsspec_config.conf.get(proto), Mapping):
             merged.update(proto_conf)
     merged.update(options)
     return merged
 
 
-def _canonical_cloud_scheme(raw_protocol: str | tuple[str, ...]) -> str:
-    """Map an fsspec protocol string or tuple to a canonical obstore cloud scheme."""
-    protocols = _protocols(raw_protocol)
+def _canonical_scheme(raw_protocol: str | tuple[str, ...]) -> str:
+    """Map an fsspec protocol string or tuple to a canonical obstore scheme."""
+    protocols = {raw_protocol.lower()} if isinstance(raw_protocol, str) else {p.lower() for p in raw_protocol}
+    if "" in protocols:
+        return "file"
     if "memory" in protocols:
         msg = "fsspec MemoryFileSystem cannot be shared with obstore; use Zarr ObjectStore(MemoryStore()) instead."
         raise UnsupportedObstoreConfigError(msg)
-    if GCS_SCHEMES.intersection(protocols):
-        return "gs"
-    if S3_SCHEMES.intersection(protocols):
-        return "s3"
-    if AZURE_SCHEMES.intersection(protocols):
-        return "abfs"
+    for scheme, aliases in _PROTOCOLS.items():
+        if not protocols.isdisjoint(aliases):
+            return scheme
     msg = f"Unsupported fsspec protocol for direct obstore I/O: {raw_protocol!r}."
     raise UnsupportedObstoreConfigError(msg)
-
-
-@dataclass(frozen=True, slots=True)
-class _ExistingStore:
-    store: ObjectStore
-
-
-@dataclass(frozen=True, slots=True)
-class _LocalStore:
-    root: str | Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,41 +123,38 @@ class _RemoteStore:
     options: dict[str, Any] = field(repr=False)
 
 
-type StoreSpec = _ExistingStore | _LocalStore | _RemoteStore
+type StoreSpec = ObjectStore | Path | _RemoteStore
 
 
-def _build_remote_store_spec(
-    raw_protocol: str | tuple[str, ...],
-    path: str,
-    options: object,
-    *,
-    merge_fsspec_config: bool = False,
-) -> _RemoteStore:
-    """Canonicalize protocol, quote the remote path, and translate fsspec options."""
-    scheme = _canonical_cloud_scheme(raw_protocol)
-    if not isinstance(options, Mapping):
-        msg = f"Cannot determine storage options for {scheme} filesystem."
-        raise UnsupportedObstoreConfigError(msg)
-    effective_options = _merge_fsspec_config(scheme, options) if merge_fsspec_config else dict(options)
-    return _RemoteStore(f"{scheme}://{quote(path.lstrip('/'), safe='/:@')}", store_options(scheme, effective_options))
+def _remote_store(scheme: str, path: str, options: Mapping[str, Any]) -> _RemoteStore:
+    url = f"{scheme}://{quote(path.lstrip('/'), safe='/:@')}"
+    return _RemoteStore(url, store_options(scheme, options))
 
 
 def _classify_fsspec_store(fs: AbstractFileSystem, path: str) -> StoreSpec:
     """Translate a filesystem and root path without initializing the native runtime."""
-    if _is_local_protocol(fs.protocol):
-        return _LocalStore(path)
-    return _build_remote_store_spec(fs.protocol, path, getattr(fs, "storage_options", None))
+    scheme = _canonical_scheme(fs.protocol)
+    if scheme == "file":
+        return Path(path)
+    options = getattr(fs, "storage_options", None)
+    if not isinstance(options, Mapping):
+        msg = f"Cannot determine storage options for {scheme} filesystem."
+        raise UnsupportedObstoreConfigError(msg)
+    return _remote_store(scheme, path, options)
 
 
 def open_store(spec: StoreSpec, *, mkdir: bool) -> ObjectStore:
     """Bind a validated backend in its owning process."""
     module = get_obstore()
     try:
-        if isinstance(spec, _ExistingStore):
-            return spec.store
-        if isinstance(spec, _LocalStore):
-            return module.store.LocalStore(prefix=spec.root, mkdir=mkdir)
-        return module.store.from_url(spec.url, **spec.options)
+        store: ObjectStore
+        if isinstance(spec, Path):
+            store = module.store.LocalStore(prefix=spec, mkdir=mkdir)
+        elif isinstance(spec, _RemoteStore):
+            store = module.store.from_url(spec.url, **spec.options)
+        else:
+            store = spec
+        return store
     except module.exceptions.BaseError as exc:
         msg = "Could not initialize the native obstore backend."
         raise UnsupportedObstoreConfigError(msg) from exc
@@ -274,20 +181,15 @@ def resolve_segy_obstore_input(
             to ``obstore``.
     """
     require_obstore()
-    protocol = input_path.protocol
+    scheme = _canonical_scheme(input_path.protocol)
     raw_options = input_path.storage_options if storage_options is None else storage_options
-    if _is_local_protocol(protocol):
-        options = _merge_fsspec_config("file", raw_options)
+    options = _merge_fsspec_config(scheme, raw_options)
+    if scheme == "file":
         if options:
             msg = f"Unsupported local storage options for obstore: {sorted(options)}."
             raise UnsupportedObstoreConfigError(msg)
         return input_path.path, {}
-    remote = _build_remote_store_spec(
-        protocol,
-        input_path.path,
-        raw_options,
-        merge_fsspec_config=True,
-    )
+    remote = _remote_store(scheme, input_path.path, options)
     return remote.url, remote.options
 
 
@@ -297,9 +199,9 @@ def classify_zarr_store(store_path: StorePath) -> StoreSpec:
     store = store_path.store
 
     if isinstance(store, ZarrObjectStore):
-        return _ExistingStore(store.store)
+        return cast("ObjectStore", store.store)
     if isinstance(store, ZarrLocalStore):
-        return _LocalStore(store.root)
+        return store.root
     if isinstance(store, ZarrFsspecStore):
         return _classify_fsspec_store(store.fs, store.path)
 

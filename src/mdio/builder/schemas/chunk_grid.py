@@ -28,18 +28,18 @@ def resolve_chunk_shape(chunk_shape: tuple[int, ...], sizes: tuple[int, ...]) ->
     return tuple(size if chunk_size == -1 else chunk_size for chunk_size, size in zip(chunk_shape, sizes, strict=True))
 
 
-def validate_shape(shape: tuple[int, ...], label: str, *, expected_ndim: int | None = None) -> None:
+def validate_shape(shape: tuple[int, ...], label: str, *, expected_ndim: int) -> None:
     """Validate rank and entries (positive integers or ``-1`` placeholder) for a shape config.
 
     Args:
         shape: Shape tuple to validate.
         label: Field name used in error messages (e.g. ``"chunk_shape"`` or ``"shard_shape"``).
-        expected_ndim: Optional expected number of dimensions.
+        expected_ndim: Expected number of dimensions.
 
     Raises:
         ValueError: If rank mismatches ``expected_ndim`` or any entry is neither positive nor ``-1``.
     """
-    if expected_ndim is not None and len(shape) != expected_ndim:
+    if len(shape) != expected_ndim:
         msg = f"{label} {shape} has {len(shape)} dimensions, expected {expected_ndim}."
         raise ValueError(msg)
     if any(size <= 0 and size != -1 for size in shape):
@@ -47,23 +47,16 @@ def validate_shape(shape: tuple[int, ...], label: str, *, expected_ndim: int | N
         raise ValueError(msg)
 
 
-def validate_shard_alignment(chunk_shape: tuple[int, ...], shard_shape: tuple[int, ...] | None) -> None:
-    """Validate that ``shard_shape`` aligns with ``chunk_shape`` on every axis.
+def validate_layout(chunk_shape: tuple[int, ...], shard_shape: tuple[int, ...] | None, ndim: int) -> None:
+    """Validate a template or schema layout before the full axis sizes are known."""
+    validate_shape(chunk_shape, "chunk_shape", expected_ndim=ndim)
+    if shard_shape is not None:
+        validate_shape(shard_shape, "shard_shape", expected_ndim=ndim)
+        _validate_shard_alignment(chunk_shape, shard_shape)
 
-    Assumes individual entries of both shapes are positive integers or ``-1`` placeholders.
-    Concrete shard extents must be positive integer multiples of their chunk extents (equality
-    is allowed). A concrete shard extent cannot be paired with a ``-1`` full-axis chunk.
 
-    Args:
-        chunk_shape: Chunk shape along each dimension.
-        shard_shape: Shard shape along each dimension, or ``None`` when sharding is disabled.
-
-    Raises:
-        ValueError: If ranks disagree, a concrete shard is paired with a ``-1`` chunk, or a
-            concrete shard extent is not a positive integer multiple of its chunk extent.
-    """
-    if shard_shape is None:
-        return
+def _validate_shard_alignment(chunk_shape: tuple[int, ...], shard_shape: tuple[int, ...]) -> None:
+    """Require whole chunks per shard, including matching full-axis placeholders."""
     if len(shard_shape) != len(chunk_shape):
         msg = f"shard_shape {shard_shape} must match the rank of chunk_shape {chunk_shape}."
         raise ValueError(msg)
@@ -118,7 +111,8 @@ class RegularChunkShape(CamelCaseStrictModel):
     @model_validator(mode="after")
     def _validate_shard_shape(self) -> RegularChunkShape:
         """Ensure optional shard_shape aligns with chunk_shape."""
-        validate_shard_alignment(self.chunk_shape, self.shard_shape)
+        if self.shard_shape is not None:
+            _validate_shard_alignment(self.chunk_shape, self.shard_shape)
         return self
 
 
@@ -146,7 +140,9 @@ class RegularChunkGrid(CamelCaseStrictModel):
         sizes: tuple[int, ...],
     ) -> RegularChunkGrid:
         """Build a validated :class:`RegularChunkGrid` with ``-1`` placeholders resolved against ``sizes``."""
-        validate_shard_alignment(chunk_shape, shard_shape)
+        # Only placeholders need checking before resolution. RegularChunkShape checks concrete extents.
+        if shard_shape is not None and (-1 in chunk_shape or -1 in shard_shape):
+            _validate_shard_alignment(chunk_shape, shard_shape)
         resolved_chunks = resolve_chunk_shape(chunk_shape, sizes)
         resolved_shards = _resolve_shard_shape(shard_shape, resolved_chunks, sizes)
         return cls(configuration=RegularChunkShape(chunk_shape=resolved_chunks, shard_shape=resolved_shards))

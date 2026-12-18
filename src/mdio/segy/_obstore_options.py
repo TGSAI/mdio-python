@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import json
 import math
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import TypeGuard
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 class UnsupportedObstoreConfigError(RuntimeError):
     """Raised when a store or fsspec option set cannot be faithfully translated to ``obstore``."""
 
 
-S3_SCHEMES = frozenset({"s3", "s3a"})
-GCS_SCHEMES = frozenset({"gs", "gcs"})
-AZURE_SCHEMES = frozenset({"az", "azure", "abfs", "abfss", "adl"})
+CLOUD_PROTOCOLS = {
+    "s3": ("s3", "s3a"),
+    "gs": ("gs", "gcs"),
+    "abfs": ("abfs", "az", "abfss", "azure", "adl"),
+}
 # fsspec file caching and loop settings do not apply to direct byte-range requests.
 _COMMON_OPTIONS = {
     "anon",
@@ -161,11 +167,8 @@ def _translate_s3_options(
         raise UnsupportedObstoreConfigError(msg)
 
     # Top-level fsspec storage_options consistently take precedence over nested client_kwargs.
-    region = storage_options.get("region_name") or client_opts.get("region_name")
-    if region:
-        config["region"] = str(region)
-
     for fsspec_key, client_key, obstore_key in (
+        ("region_name", "region_name", "region"),
         ("key", "aws_access_key_id", "access_key_id"),
         ("secret", "aws_secret_access_key", "secret_access_key"),
     ):
@@ -203,7 +206,7 @@ def _translate_gcs_token(token: object, config: dict[str, Any]) -> None:
         raise UnsupportedObstoreConfigError(msg)
 
 
-def store_options(scheme: str, storage_options: dict[str, Any]) -> dict[str, Any]:
+def store_options(scheme: str, storage_options: Mapping[str, Any]) -> dict[str, Any]:
     """Translate fsspec options to native store and client settings.
 
     Args:
@@ -225,7 +228,7 @@ def store_options(scheme: str, storage_options: dict[str, Any]) -> dict[str, Any
         raise UnsupportedObstoreConfigError(msg)
     client_opts = {key: value for key, value in raw_client_opts.items() if value is not None}
     allowed = {"endpoint_url"}
-    if scheme in S3_SCHEMES:
+    if scheme in CLOUD_PROTOCOLS["s3"]:
         allowed.update(_S3_CLIENT_OPTIONS)
     _check_options(client_opts, allowed, "client_kwargs")
 
@@ -233,19 +236,19 @@ def store_options(scheme: str, storage_options: dict[str, Any]) -> dict[str, Any
     client_options: dict[str, Any] = {}
     endpoint = storage_options.get("endpoint_url") or client_opts.get("endpoint_url")
     if endpoint:
-        config["base_url" if scheme in GCS_SCHEMES else "endpoint"] = str(endpoint)
+        config["base_url" if scheme in CLOUD_PROTOCOLS["gs"] else "endpoint"] = str(endpoint)
         if str(endpoint).lower().startswith("http://"):
             client_options["allow_http"] = True
     if storage_options.get("anon"):
         config["skip_signature"] = True
 
-    if scheme in S3_SCHEMES:
+    if scheme in CLOUD_PROTOCOLS["s3"]:
         _check_options(storage_options, _COMMON_OPTIONS | _S3_OPTIONS, scheme)
         _translate_s3_options(storage_options, client_opts, config, client_options)
-    elif scheme in GCS_SCHEMES:
+    elif scheme in CLOUD_PROTOCOLS["gs"]:
         _check_options(storage_options, _COMMON_OPTIONS | {"token"}, scheme)
         _translate_gcs_token(storage_options.get("token"), config)
-    elif scheme in AZURE_SCHEMES:
+    elif scheme in CLOUD_PROTOCOLS["abfs"]:
         _check_options(storage_options, _COMMON_OPTIONS | _AZURE_OPTIONS, scheme)
         for key in _AZURE_OPTIONS:
             if value := storage_options.get(key):

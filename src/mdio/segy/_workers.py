@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -86,53 +87,20 @@ class _WorkerState:
     shard_layout: ShardLayout | None
 
 
-class _RegionBuffer:
-    """Preallocated spatial buffer paired with its target Zarr array."""
-
-    def __init__(self, array: zarr_Array[Any], shape: tuple[int, ...]) -> None:
-        self._array = array
-        self._buf = np.full(shape, array.fill_value)
-
-    def scatter(self, positions: np.ndarray | tuple[np.ndarray, ...], values: np.ndarray) -> None:
-        """Scatter decoded values at ``positions`` into the region buffer."""
-        self._buf[positions] = values
-
-    def flush(self, spatial_slices: tuple[slice, ...]) -> None:
-        """Write the populated buffer to the target Zarr array."""
-        self._array[spatial_slices] = self._buf
-
-
 class _HeaderBuffers:
-    """Allocate, scatter, and flush optional header and raw-header buffers for one spatial region."""
+    """Buffer optional header arrays until the entire spatial region is written."""
 
     def __init__(self, state: _WorkerState, shape: tuple[int, ...]) -> None:
-        self._headers = None if state.header_array is None else _RegionBuffer(state.header_array, shape)
-        # NOTE: Raw headers are not intended to remain a feature of SEG-Y ingestion; remove once dropped.
-        self._raw_headers = None if state.raw_header_array is None else _RegionBuffer(state.raw_header_array, shape)
-
-    @property
-    def want_raw_headers(self) -> bool:
-        """Return True when the store has a ``raw_headers`` array to populate."""
-        return self._raw_headers is not None
-
-    def scatter(
-        self,
-        positions: np.ndarray | tuple[np.ndarray, ...],
-        headers: np.ndarray,
-        raw_headers: np.ndarray | None,
-    ) -> None:
-        """Write decoded headers (and optional raw headers) into the region buffers."""
-        if self._headers is not None:
-            self._headers.scatter(positions, headers)
-        if self._raw_headers is not None and raw_headers is not None:
-            self._raw_headers.scatter(positions, raw_headers)
+        self._state = state
+        self.headers = None if state.header_array is None else np.full(shape, state.header_array.fill_value)
+        self.raw_headers = None if state.raw_header_array is None else np.full(shape, state.raw_header_array.fill_value)
 
     def flush(self, spatial_slices: tuple[slice, ...]) -> None:
         """Write populated header buffers to their Zarr arrays."""
-        if self._headers is not None:
-            self._headers.flush(spatial_slices)
-        if self._raw_headers is not None:
-            self._raw_headers.flush(spatial_slices)
+        if self._state.header_array is not None and self.headers is not None:
+            self._state.header_array[spatial_slices] = self.headers
+        if self._state.raw_header_array is not None and self.raw_headers is not None:
+            self._state.raw_header_array[spatial_slices] = self.raw_headers
 
 
 def build_trace_worker_state(
@@ -172,41 +140,6 @@ def build_trace_worker_state(
     )
 
 
-def _write_sharded_region(
-    state: _WorkerState,
-    shard_layout: ShardLayout,
-    spatial_slices: tuple[slice, ...],
-    local_grid_map: np.ndarray,
-    not_null: np.ndarray,
-) -> ChunkStats | None:
-    """Read one spatial shard column by inner chunks, encode inline, and commit its time shards."""
-    header_bufs = _HeaderBuffers(state, local_grid_map.shape)
-    stats = StatsAccumulator()
-
-    with ShardColumn(shard_layout, spatial_slices, state.data_array.shape[-1]) as column:
-        for block in ChunkIterator(local_grid_map.shape, shard_layout.spec.chunk_shape[:-1]).iter_slices():
-            live_mask = not_null[block]
-            if not live_mask.any():
-                continue
-            trace_indexes = local_grid_map[block][live_mask]
-            order, traces, block_raw_headers = fetch_traces(
-                state.segy_file,
-                trace_indexes,
-                keep_raw_headers=header_bufs.want_raw_headers,
-            )
-            live = tuple(axis[order] for axis in np.nonzero(live_mask))
-            region_live = tuple(axis + s.start for axis, s in zip(live, block, strict=True))
-            header_bufs.scatter(region_live, traces["header"], block_raw_headers)
-            samples = traces["data"]
-            stats.add(summarize_samples(samples))
-            column.write(block, live, samples)
-            del traces, samples, block_raw_headers
-
-        column.flush()
-    header_bufs.flush(spatial_slices)
-    return stats.summary()
-
-
 def run_trace_task(state: _WorkerState, region_slices: tuple[slice, ...]) -> ChunkStats | None:
     """Write a subset of traces from ``region_slices`` using an initialized :class:`_WorkerState`."""
     spatial_slices = region_slices[:-1]  # minus last (vertical) axis
@@ -218,25 +151,37 @@ def run_trace_task(state: _WorkerState, region_slices: tuple[slice, ...]) -> Chu
     if not not_null.any():
         return None
 
-    if state.shard_layout is not None:
-        return _write_sharded_region(state, state.shard_layout, spatial_slices, local_grid_map, not_null)
+    # Dense writes consume one whole region; direct writes stream its inner spatial chunks.
+    layout = state.shard_layout
+    block_shape = local_grid_map.shape if layout is None else layout.spec.chunk_shape[:-1]
+    writer = nullcontext() if layout is None else ShardColumn(layout, spatial_slices, state.data_array.shape[-1])
+    buffers = _HeaderBuffers(state, local_grid_map.shape)
+    stats = StatsAccumulator()
+    with writer as column:
+        for block in ChunkIterator(local_grid_map.shape, block_shape).iter_slices():
+            mask = not_null[block]
+            if not mask.any():
+                continue
+            order, traces, raw_headers = fetch_traces(
+                state.segy_file, local_grid_map[block][mask], keep_raw_headers=buffers.raw_headers is not None
+            )
+            live = tuple(axis[order] for axis in np.nonzero(mask))
+            if buffers.headers is not None:
+                buffers.headers[block][live] = traces["header"]
+            if buffers.raw_headers is not None and raw_headers is not None:
+                buffers.raw_headers[block][live] = raw_headers
+            samples = traces["data"]
+            stats.add(summarize_samples(samples))
+            if column is None:
+                shape = tuple(s.stop - s.start for s in region_slices)
+                dense = np.full(shape, state.data_array.fill_value, dtype=state.data_array.dtype)
+                dense[live] = samples
+                state.data_array[region_slices] = dense
+            else:
+                column.write(block, live, samples)
+            del traces, samples, raw_headers
 
-    full_shape = tuple(s.stop - s.start for s in region_slices)
-    header_shape = tuple(s.stop - s.start for s in spatial_slices)
-
-    header_bufs = _HeaderBuffers(state, header_shape)
-    order, traces, raw_headers = fetch_traces(
-        state.segy_file,
-        local_grid_map[not_null],
-        keep_raw_headers=header_bufs.want_raw_headers,
-    )
-    live = tuple(axis[order] for axis in np.nonzero(not_null))
-    header_bufs.scatter(live, traces["header"], raw_headers)
-    header_bufs.flush(spatial_slices)
-
-    samples = traces["data"]
-    tmp_samples = np.full(full_shape, state.data_array.fill_value, dtype=state.data_array.dtype)
-    tmp_samples[live] = samples
-    state.data_array[region_slices] = tmp_samples
-
-    return summarize_samples(samples)
+        if column is not None:
+            column.flush()
+    buffers.flush(spatial_slices)
+    return stats.summary()

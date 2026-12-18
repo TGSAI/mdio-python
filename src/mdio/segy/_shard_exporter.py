@@ -44,7 +44,6 @@ from mdio.segy._shard_layout import ShardCodecSpec
 from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_reader import column_index_bytes
 from mdio.segy._shard_reader import iter_shard_blocks
-from mdio.segy.creation import make_segy_factory
 from mdio.segy.creation import prepare_segy_file_headers
 from mdio.segy.utilities import project_headers_array
 from mdio.segy.utilities import resolve_projected_header_dtype
@@ -112,8 +111,8 @@ class _ExportWorkerConfig:
     input_path: str
     storage_options: dict[str, Any] | None
     data_variable_name: str
-    segy_spec: SegySpec
-    binary_header: dict[str, int]
+    segy_factory: SegyFactory
+    header_dtype: np.dtype[Any]
     output_path: str
     base_offset: int
     trace_byte_size: int
@@ -127,7 +126,6 @@ class _ExportWorkerState:
     config: _ExportWorkerConfig
     header_array: zarr_Array[Any]
     layout: ShardLayout
-    segy_factory: SegyFactory
 
 
 def _export_worker_bytes(
@@ -202,7 +200,7 @@ def _build_export_worker_state(
     *,
     zarr_group: zarr_Group | None = None,
 ) -> _ExportWorkerState:
-    """Build Zarr, ``obstore``, and ``SegyFactory`` handles without mutating process threading."""
+    """Open worker-local Zarr and ``obstore`` handles."""
     if zarr_group is None:
         zarr_group = zarr_open_group(
             config.input_path, mode="r", storage_options=config.storage_options, use_consolidated=False
@@ -212,22 +210,20 @@ def _build_export_worker_state(
         config=config,
         header_array=zarr_group.get_array("headers"),
         layout=ShardLayout.open(data_array, config.geometry, read_only=True),
-        segy_factory=make_segy_factory(spec=config.segy_spec, binary_header=config.binary_header),
     )
 
 
 def _read_projected_headers(
-    header_array: zarr_Array[Any],
-    segy_spec: SegySpec,
+    state: _ExportWorkerState,
     origin_slices: tuple[slice, ...],
     local_slices: tuple[slice, ...],
 ) -> NDArray[Any]:
-    """Read a shard-local slice of headers from ``header_array`` and project onto ``segy_spec``."""
+    """Read a shard-local slice of headers and project onto the export layout."""
     global_slices = tuple(
         slice(origin.start + local.start, origin.start + local.stop)
         for origin, local in zip(origin_slices, local_slices, strict=True)
     )
-    return project_headers_array(np.asarray(header_array[global_slices]), segy_spec)
+    return project_headers_array(np.asarray(state.header_array[global_slices]), state.config.header_dtype)
 
 
 def _decode_and_write_block(  # noqa: PLR0913
@@ -270,7 +266,7 @@ def _decode_and_write_block(  # noqa: PLR0913
         if cnt == 0:
             continue
         trace_off = int(starts[outer_local])
-        raw_segy = state.segy_factory.create_traces(
+        raw_segy = config.segy_factory.create_traces(
             block_headers_live[cursor : cursor + cnt],
             samples_buf[cursor : cursor + cnt],
         )
@@ -301,7 +297,7 @@ def _export_shard_with_state(state: _ExportWorkerState, task: _ShardExportTask) 
     headers_region: NDArray[Any] | None = None
     if len(live_blocks) >= bbox_blocks * _SPARSE_HEADER_BBOX_RATIO:
         hdr_slices = tuple(slice(h0, h1) for h0, h1 in zip(hdr_starts, hdr_stops, strict=True))
-        headers_region = _read_projected_headers(state.header_array, config.segy_spec, task.spatial_slices, hdr_slices)
+        headers_region = _read_projected_headers(state, task.spatial_slices, hdr_slices)
 
     traces_written = 0
     row_cursors = task.shard_row_start.copy()
@@ -315,9 +311,7 @@ def _export_shard_with_state(state: _ExportWorkerState, task: _ShardExportTask) 
                 )
                 block_headers = headers_region[hdr_block_slices]
             else:
-                block_headers = _read_projected_headers(
-                    state.header_array, config.segy_spec, task.spatial_slices, block_slices
-                )
+                block_headers = _read_projected_headers(state, task.spatial_slices, block_slices)
             traces_written += _decode_and_write_block(
                 state=state,
                 fd=fd,
@@ -443,18 +437,18 @@ def try_export_sharded_to_segy(
         return None
     default_variable_name, data_array, codec_spec = resolved
 
-    factory, binary_header, text_header_bytes, binary_header_bytes = prepare_segy_file_headers(zarr_group, segy_spec)
+    factory, file_header = prepare_segy_file_headers(zarr_group, segy_spec)
 
     # Validate header projection up front before touching output_path.
     header_array = zarr_group.get_array("headers")
-    resolve_projected_header_dtype(header_array.dtype, segy_spec)
+    header_dtype = resolve_projected_header_dtype(header_array.dtype, segy_spec)
 
     trace_mask = zarr_group.get_array("trace_mask")
     if trace_mask.shape != data_array.shape[:-1] or header_array.shape != trace_mask.shape:
         msg = f"Shape mismatch: samples {data_array.shape}, headers {header_array.shape}, mask {trace_mask.shape}."
         raise ValueError(msg)
     planner = _ShardTaskPlanner(trace_mask, selection_mask, codec_spec.shard_shape[:-1])
-    base_offset = len(text_header_bytes) + len(binary_header_bytes)
+    base_offset = len(file_header)
     trace_byte_size = int(factory.spec.trace.itemsize)
     plan, tasks = _plan_export(
         codec_spec,
@@ -464,15 +458,13 @@ def try_export_sharded_to_segy(
         trace_byte_size=trace_byte_size,
     )
 
-    with output_path.open("wb") as fp:
-        fp.write(text_header_bytes)
-        fp.write(binary_header_bytes)
+    output_path.write_bytes(file_header)
     worker_config = _ExportWorkerConfig(
         input_path=input_path.as_posix(),
         storage_options=storage_options,
         data_variable_name=default_variable_name,
-        segy_spec=segy_spec,
-        binary_header=binary_header,
+        segy_factory=factory,
+        header_dtype=header_dtype,
         output_path=os.fspath(output_path),
         base_offset=base_offset,
         trace_byte_size=trace_byte_size,

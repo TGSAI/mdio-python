@@ -201,5 +201,5 @@ def test_unsupported_options_rejected_without_leaking_values(
         _obstore._classify_fsspec_store(fs, "bucket")
     assert "custom" not in str(zarr_exc.value)
     with pytest.raises(UnsupportedObstoreConfigError, match=reason) as segy_exc:
-        _obstore._build_remote_store_spec(protocol, "bucket/input.sgy", options)
+        _obstore.resolve_segy_obstore_input(Mock(protocol=protocol, path="bucket/input.sgy", storage_options=options))
     assert "custom" not in str(segy_exc.value)

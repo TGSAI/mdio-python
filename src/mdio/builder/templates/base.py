@@ -14,8 +14,8 @@ from mdio.builder.schemas import compressors
 from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.chunk_grid import RegularChunkShape
 from mdio.builder.schemas.chunk_grid import resolve_chunk_shape
+from mdio.builder.schemas.chunk_grid import validate_layout
 from mdio.builder.schemas.chunk_grid import validate_shape
-from mdio.builder.schemas.chunk_grid import validate_shard_alignment
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.schemas.dtype import StructuredType
 from mdio.builder.schemas.v1.units import AllUnitModel
@@ -407,10 +407,7 @@ class AbstractDatasetTemplate(ABC):
                 "set `full_chunk_shape` and `full_shard_shape` explicitly."
             )
             raise ValueError(msg)
-        expected_ndim = len(self._dim_names)
-        validate_shape(chunks, "chunk_shape", expected_ndim=expected_ndim)
-        validate_shape(shards, "shard_shape", expected_ndim=expected_ndim)
-        validate_shard_alignment(chunks, shards)
+        validate_layout(chunks, shards, len(self._dim_names))
         self._var_chunk_shape = chunks
         self._var_shard_shape = shards
         return self

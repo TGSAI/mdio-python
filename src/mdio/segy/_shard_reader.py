@@ -9,7 +9,6 @@ from mdio.segy._async import READ_CONCURRENCY
 from mdio.segy._async import bounded_reads
 from mdio.segy._obstore import get_obstore
 from mdio.segy._obstore import get_obstore_loop
-from mdio.segy._obstore import is_obstore_not_found
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -33,15 +32,14 @@ def column_index_bytes(spec: ShardCodecSpec, n_samples: int) -> int:
 
 async def _read_index(layout: ShardLayout, path: str) -> NDArray[np.uint64] | None:
     """Fetch the trailing index. Strict missing-shard reads are delegated to Zarr at planning."""
+    obstore = get_obstore()
     try:
-        response = await get_obstore().get_async(
+        response = await obstore.get_async(
             layout.object_store, path, options={"range": {"suffix": layout.spec.expected_index_size}}
         )
         raw = await response.bytes_async()
-    except Exception as exc:
-        if is_obstore_not_found(exc):
-            return None
-        raise
+    except (FileNotFoundError, obstore.exceptions.NotFoundError):
+        return None
     return layout.decode_index(memoryview(raw))
 
 

@@ -1,89 +1,45 @@
-"""Batched in-place SEG-Y trace fetching for streaming sharded ingestion.
-
-Unlike ``segy.TraceIndexer.fetch`` — which downloads all byte ranges for a block, concatenates
-them into one raw buffer, decodes into a second array, and fancy-indexes into a third (~4x peak
-memory per inner-chunk column) — this reader coalesces adjacent traces into bounded 8 MiB ranges
-and decodes each batch directly into one preallocated array in ascending file order.
-"""
+"""Byte-bounded SEG-Y reads for header scans and trace ingestion."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from typing import Any
 
 import numpy as np
 from segy.arrays import HeaderArray
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-    from numpy.typing import NDArray
-
     from mdio.segy.file import SegyFileWrapper
 
 
-# One range request is at most 8 MiB of whole traces.
+# Keep adjacent range requests parallel without joining them into a second full column.
 FETCH_REQUEST_BYTES = 8 * 1024**2
-# Peak raw-blob byte budget per range-read batch (64 MiB). Packing runs by byte budget keeps
-# contiguous 8 MiB reads at 8 concurrent requests while letting smaller non-contiguous runs
-# pipeline together inside async filesystems (e.g. s3fs) or direct range readers without extra
-# round-trip barriers.
 FETCH_BATCH_BYTES = 8 * FETCH_REQUEST_BYTES
 
 
-type _TraceRun = tuple[int, int, int]  # output row, first trace on disk, trace count
-
-
-def _batch_runs(runs: list[_TraceRun], itemsize: int) -> Iterator[list[_TraceRun]]:
-    start = 0
-    batch_bytes = 0
-    for i, (_, _, count) in enumerate(runs):
-        run_bytes = count * itemsize
-        if i > start and batch_bytes + run_bytes > FETCH_BATCH_BYTES:
-            yield runs[start:i]
-            start = i
-            batch_bytes = 0
-        batch_bytes += run_bytes
-    if start < len(runs):
-        yield runs[start:]
-
-
-def _iter_fetched_runs(
-    segy_file: SegyFileWrapper,
-    runs: list[_TraceRun],
-    itemsize: int,
-) -> Iterator[tuple[int, int, NDArray[np.uint8]]]:
-    """Fetch ``(row, first_trace, count)`` runs in byte-bounded range-read batches."""
-    trace_offset = int(segy_file.spec.trace.offset or 0)
-    for current_batch in _batch_runs(runs, itemsize):
-        starts = [trace_offset + first_trace * itemsize for _, first_trace, _ in current_batch]
-        ends = [start + count * itemsize for start, (_, _, count) in zip(starts, current_batch, strict=True)]
-        blobs = segy_file.read_range_buffers(starts, ends, coalesce_adjacent=False)
-        for (row, _, count), blob in zip(current_batch, blobs, strict=True):
-            yield row, count, np.frombuffer(blob, dtype=np.uint8)
-        del blobs
-
-
-def plan_trace_runs(sorted_traces: np.ndarray, max_traces: int) -> list[tuple[int, int]]:
-    """Split ascending trace indexes into runs of consecutive traces.
-
-    Args:
-        sorted_traces: Trace indexes in ascending order.
-        max_traces: Upper bound on traces per run. Values below 1 are treated as 1.
-
-    Returns:
-        ``(first_row, row_count)`` pairs into ``sorted_traces``. Each run is one contiguous
-        byte range in the SEG-Y file.
-    """
-    if sorted_traces.size == 0:
-        return []
-    breaks = np.flatnonzero(np.diff(sorted_traces) != 1) + 1
-    bounds = [0, *breaks.tolist(), int(sorted_traces.size)]
-    step = max(1, max_traces)
-    runs: list[tuple[int, int]] = []
-    for run_start, run_stop in zip(bounds[:-1], bounds[1:], strict=True):
-        runs.extend((row, min(step, run_stop - row)) for row in range(run_start, run_stop, step))
-    return runs
+def _read_runs(segy_file: SegyFileWrapper, indices: np.ndarray, *, headers_only: bool) -> np.ndarray:
+    """Read contiguous runs directly into the output without joining their buffers."""
+    indexer = segy_file.trace
+    dtype = indexer.spec.dtype
+    result = np.empty(len(indices), dtype=dtype["header"] if headers_only else dtype)
+    target = result.view("V")  # Structured assignment would discard unnamed header bytes.
+    step = max(1, min(FETCH_REQUEST_BYTES, FETCH_BATCH_BYTES) // dtype.itemsize)
+    batch = step * max(1, FETCH_BATCH_BYTES // (step * dtype.itemsize))
+    row = 0
+    for first in range(0, len(indices), batch):
+        group = indices[first : first + batch]
+        starts, ends = indexer.indices_to_byte_ranges(group)
+        # Split at gaps and at the request limit, retaining just the endpoints of each run.
+        split = np.diff(group) != 1
+        split[step - 1 :: step] = True
+        bounds = np.r_[0, np.flatnonzero(split) + 1, len(group)]
+        for buffer in segy_file.read_range_buffers(
+            starts[bounds[:-1]].tolist(), ends[bounds[1:] - 1].tolist(), coalesce_adjacent=False
+        ):
+            block = np.frombuffer(buffer, dtype=dtype)
+            target[row : row + len(block)] = (block["header"] if headers_only else block).view("V")
+            row += len(block)
+            del block, buffer
+    return result
 
 
 def fetch_trace_headers(segy_file: SegyFileWrapper, trace_range: tuple[int, int]) -> HeaderArray:
@@ -112,27 +68,8 @@ def fetch_trace_headers(segy_file: SegyFileWrapper, trace_range: tuple[int, int]
         )
         raise IndexError(msg)
 
-    n_traces = stop_idx - start_idx
-    trace_dtype = segy_file.spec.trace.dtype
-    header_dtype = segy_file.spec.trace.header.dtype
-    headers = np.empty(n_traces, dtype=header_dtype)
-    if n_traces == 0:
-        return HeaderArray(segy_file.accessors.header_decode_pipeline.apply(headers))
-
-    itemsize = trace_dtype.itemsize
-    header_field = trace_dtype.fields["header"] if trace_dtype.fields is not None else None
-    header_offset = int(header_field[1]) if header_field is not None else 0
-    header_itemsize = header_dtype.itemsize
-    header_bytes = headers.view(np.uint8).reshape(n_traces, header_itemsize)
-
-    step = max(1, FETCH_REQUEST_BYTES // itemsize)
-    runs = [(row, start_idx + row, min(step, n_traces - row)) for row in range(0, n_traces, step)]
-
-    for row, count, raw in _iter_fetched_runs(segy_file, runs, itemsize):
-        raw_traces = raw.reshape(count, itemsize)
-        header_bytes[row : row + count] = raw_traces[:, header_offset : header_offset + header_itemsize]
-
-    return HeaderArray(segy_file.accessors.header_decode_pipeline.apply(headers))
+    headers = _read_runs(segy_file, np.arange(start_idx, stop_idx, dtype=np.int64), headers_only=True)
+    return HeaderArray(segy_file.header.post_process(headers))
 
 
 def fetch_traces(
@@ -141,13 +78,7 @@ def fetch_traces(
     *,
     keep_raw_headers: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Fetch and decode traces into one preallocated array in ascending file order.
-
-    Contiguous trace indexes are coalesced into bounded byte ranges and read via
-    ``SegyFile.read_range_buffers`` using the file's configured storage backend. When the decoded
-    dtype keeps the same itemsize as the raw SEG-Y trace dtype, decoding happens in place;
-    widening transforms fall back to a dedicated output buffer. Raises ``OSError`` via
-    ``SegyFile.read_range_buffers`` on short or mismatched reads.
+    """Fetch traces in file order, letting segy coalesce scattered reads and decode each batch.
 
     Args:
         segy_file: Open SEG-Y file.
@@ -158,51 +89,48 @@ def fetch_traces(
         ``(order, traces, raw_headers)``. Row ``i`` of ``traces`` and ``raw_headers`` is trace
         ``trace_indexes[order[i]]``. ``raw_headers`` is None unless requested.
 
-    Raises:
+    Raises:  # noqa: DOC502
         IndexError: If any trace index is negative or outside ``[0, segy_file.num_traces)``.
     """
     order = np.argsort(trace_indexes, kind="stable")
     sorted_traces = trace_indexes[order].astype(np.int64, copy=False)
     trace_dtype = segy_file.spec.trace.dtype
-    itemsize = trace_dtype.itemsize
-    pipeline = segy_file.accessors.trace_decode_pipeline
-
-    traces = np.empty(sorted_traces.size, dtype=trace_dtype)
+    indexer = segy_file.trace
     raw_headers = (
         np.empty(sorted_traces.size, dtype=np.dtype((np.void, segy_file.spec.trace.header.itemsize)))
         if keep_raw_headers
         else None
     )
     if sorted_traces.size == 0:
-        return order, pipeline.apply(traces), raw_headers
-    if int(sorted_traces[0]) < 0 or int(sorted_traces[-1]) >= segy_file.num_traces:
-        msg = (
-            f"Trace index out of bounds for {segy_file.url} "
-            f"(num_traces={segy_file.num_traces}, min={int(sorted_traces[0])}, max={int(sorted_traces[-1])})."
-        )
-        raise IndexError(msg)
-    step = max(1, FETCH_REQUEST_BYTES // itemsize)
-    runs = [(row, int(sorted_traces[row]), count) for row, count in plan_trace_runs(sorted_traces, step)]
-    # Copy bytes directly because structured assignment skips unnamed header bytes.
-    trace_bytes = traces.view(np.uint8)
-    for row, count, raw in _iter_fetched_runs(segy_file, runs, itemsize):
-        trace_bytes[row * itemsize : (row + count) * itemsize] = raw
-    if raw_headers is not None:
-        raw_headers[:] = traces["header"].view(raw_headers.dtype)
+        return order, indexer.post_process(np.empty(0, dtype=trace_dtype)), raw_headers
+    indexer.normalize_and_validate_query(sorted_traces)
 
-    # Adjacent output rows can be decoded together even when their file offsets are scattered.
-    decoded_dtype: np.dtype[Any] = trace_dtype
-    out_traces: np.ndarray | None = None
+    # Dense and tiled columns benefit from direct copies. For isolated traces, segy's
+    # indexer can join the buffers faster than copying them one at a time in Python.
+    column = None
+    if np.any(np.diff(sorted_traces) == 1):
+        column = _read_runs(segy_file, sorted_traces, headers_only=False)
+
+    # Allow for the joined read buffer and two temporary sample arrays during IBM conversion.
+    step = max(1, FETCH_BATCH_BYTES // (3 * trace_dtype.itemsize))
     for row in range(0, sorted_traces.size, step):
         rows = slice(row, row + step)
-        decoded = pipeline.apply(traces[rows])
-        decoded_dtype = decoded.dtype
-        if decoded_dtype.itemsize != itemsize:
-            if out_traces is None:
-                out_traces = np.empty(sorted_traces.size, dtype=decoded_dtype)
-            out_traces[rows] = decoded
-        elif not np.shares_memory(decoded, traces):
-            traces.view(decoded_dtype)[rows] = decoded
-
-    result = out_traces if out_traces is not None else traces.view(decoded_dtype)
-    return order, result, raw_headers
+        if column is None:
+            # fetch squeezes singleton batches. Preserve unnamed header bytes before in-place decoding.
+            raw = np.asarray(indexer.fetch(sorted_traces[rows], raw=True)).reshape(-1).view(trace_dtype)
+        else:
+            raw = column[rows]
+        if raw_headers is not None:
+            raw_headers[rows] = raw["header"].view(raw_headers.dtype)
+        decoded = indexer.post_process(raw)
+        if row == 0:
+            if len(decoded) == sorted_traces.size:
+                return order, decoded, raw_headers
+            if column is not None and decoded.itemsize == column.itemsize:
+                traces = column.view(decoded.dtype)
+            else:
+                traces = np.empty(sorted_traces.size, dtype=decoded.dtype)
+        if not np.shares_memory(traces, decoded):
+            traces[rows].view("V")[:] = decoded.view("V")
+        del raw, decoded
+    return order, traces, raw_headers

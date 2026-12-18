@@ -53,18 +53,6 @@ def _sum_parts(values: list[float]) -> tuple[float, ...]:
     return tuple(parts)
 
 
-def empty_stats() -> SummaryStatistics:
-    """Return zeroed statistics for datasets with no finite, non-zero samples."""
-    return SummaryStatistics(
-        count=0,
-        min=0,
-        max=0,
-        sum=0,
-        sum_squares=0,
-        histogram=CenteredBinHistogram(bin_centers=[], counts=[]),
-    )
-
-
 def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> ChunkStats | None:
     """Summarize finite samples with ``|x| > 1e-8`` without modifying the input.
 
@@ -82,8 +70,8 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
     count = 0
     row_sums: list[float] = []
     row_sum_squares: list[float] = []
-    min_value: float | None = None
-    max_value: float | None = None
+    min_value = math.inf
+    max_value = -math.inf
 
     n_rows = int(rows.shape[0])
     is_int = np.issubdtype(rows.dtype, np.integer)
@@ -96,10 +84,8 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
             continue
         count += slab_count
         kept = values[keep]
-        slab_min = float(kept.min())
-        slab_max = float(kept.max())
-        min_value = slab_min if min_value is None else min(min_value, slab_min)
-        max_value = slab_max if max_value is None else max(max_value, slab_max)
+        min_value = min(min_value, float(kept.min()))
+        max_value = max(max_value, float(kept.max()))
 
         # Reduce per trace (fixed sample-axis order) then fold trace totals with math.fsum so
         # inner-chunk sums are invariant to trace ordering (grid order vs file order) and slab size.
@@ -107,7 +93,7 @@ def summarize_samples(samples: np.ndarray, slab: int = _STATS_SLAB_TRACES) -> Ch
         row_sums.extend(v64.sum(axis=-1).tolist())
         row_sum_squares.extend(np.square(v64).sum(axis=-1).tolist())
 
-    if min_value is None or max_value is None:
+    if count == 0:
         return None
     return ChunkStats(
         count=count,
@@ -123,8 +109,8 @@ class StatsAccumulator:
 
     def __init__(self) -> None:
         self._count = 0
-        self._min: float | None = None
-        self._max: float | None = None
+        self._min = math.inf
+        self._max = -math.inf
         self._sums: list[float] = []
         self._sum_squares: list[float] = []
 
@@ -133,8 +119,8 @@ class StatsAccumulator:
         if partial is None:
             return
         self._count += partial.count
-        self._min = partial.min if self._min is None else min(self._min, partial.min)
-        self._max = partial.max if self._max is None else max(self._max, partial.max)
+        self._min = min(self._min, partial.min)
+        self._max = max(self._max, partial.max)
         self._sums.extend(partial.sum_parts)
         self._sum_squares.extend(partial.sum_squares_parts)
         for values in (self._sums, self._sum_squares):
@@ -143,7 +129,7 @@ class StatsAccumulator:
 
     def summary(self) -> ChunkStats | None:
         """Return a compact, mergeable task summary without rounding away low bits."""
-        if self._min is None or self._max is None:
+        if self._count == 0:
             return None
         return ChunkStats(
             count=self._count,
@@ -155,12 +141,10 @@ class StatsAccumulator:
 
     def finalize(self) -> SummaryStatistics:
         """Produce the final :class:`SummaryStatistics` via :func:`math.fsum`."""
-        if self._min is None or self._max is None:
-            return empty_stats()
         return SummaryStatistics(
             count=self._count,
-            min=self._min,
-            max=self._max,
+            min=self._min if self._count else 0,
+            max=self._max if self._count else 0,
             sum=math.fsum(self._sums),
             sum_squares=math.fsum(self._sum_squares),
             histogram=CenteredBinHistogram(bin_centers=[], counts=[]),

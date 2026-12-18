@@ -145,7 +145,7 @@ def make_segy_factory(spec: SegySpec, binary_header: dict[str, int]) -> SegyFact
 def prepare_segy_file_headers(
     store: xr.Dataset | zarr_Group,
     segy_spec: SegySpec,
-) -> tuple[SegyFactory, dict[str, int], bytes, bytes]:
+) -> tuple[SegyFactory, bytes]:
     """Validate and serialize MDIO SEG-Y textual and binary file headers for export.
 
     Args:
@@ -153,7 +153,7 @@ def prepare_segy_file_headers(
         segy_spec: Target SEG-Y specification for export.
 
     Returns:
-        Tuple of ``(factory, binary_header, text_header_bytes, binary_header_bytes)``.
+        The configured trace factory and the complete SEG-Y file header.
 
     Raises:
         RuntimeError: If the SEG-Y ingestion did not finish.
@@ -176,12 +176,7 @@ def prepare_segy_file_headers(
         dict(cast("Mapping[str, int]", file_header.attrs["binaryHeader"])),
     )
     factory = make_segy_factory(spec=segy_spec, binary_header=binary_header)
-    return (
-        factory,
-        binary_header,
-        factory.create_textual_header(text_header),
-        factory.create_binary_header(binary_header),
-    )
+    return factory, factory.create_textual_header(text_header) + factory.create_binary_header(binary_header)
 
 
 def mdio_spec_to_segy(
@@ -219,11 +214,8 @@ def mdio_spec_to_segy(
         warnings.filterwarnings("ignore", message=warn, category=UserWarning)
         dataset = open_mdio(input_path, chunks=new_chunks)
 
-    factory, _, text_header_bytes, binary_header_bytes = prepare_segy_file_headers(dataset, segy_spec)
-
-    with output_path.open(mode="wb") as fp:
-        fp.write(text_header_bytes)
-        fp.write(binary_header_bytes)
+    factory, file_header = prepare_segy_file_headers(dataset, segy_spec)
+    output_path.write_bytes(file_header)
 
     return dataset, factory
 

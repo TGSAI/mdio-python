@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -166,29 +167,14 @@ class TestFetchTraces:
             data_format=SegyScalarType.FLOAT32,
             num_traces=24,
         )
-        # 12 non-contiguous single-trace runs (>8 requests) fit well within FETCH_BATCH_BYTES.
-        indices = np.arange(0, 24, 2, dtype=np.int64)
-        orig_read_range_buffers = segy_file.read_range_buffers
-        orig_apply = segy_file.accessors.trace_decode_pipeline.apply
-        batch_sizes: list[int] = []
-        decode_sizes: list[int] = []
-
-        def _recording_read_range_buffers(
-            starts: list[int], ends: list[int], *, coalesce_adjacent: bool = True
-        ) -> object:
-            batch_sizes.append(len(starts))
-            return orig_read_range_buffers(starts, ends, coalesce_adjacent=coalesce_adjacent)
-
-        def _recording_apply(arr: np.ndarray) -> np.ndarray:
-            decode_sizes.append(len(arr))
-            return orig_apply(arr)
-
-        monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", 5 * segy_file.spec.trace.dtype.itemsize)
-        monkeypatch.setattr(segy_file, "read_range_buffers", _recording_read_range_buffers)
-        monkeypatch.setattr(segy_file.accessors.trace_decode_pipeline, "apply", _recording_apply)
-        order, traces, _ = fetch_traces(segy_file, indices)
-        assert batch_sizes == [len(indices)]
-        assert decode_sizes == [5, 5, 2]
+        # Include a singleton final batch: segy's indexer squeezes single records.
+        indices = np.arange(0, 22, 2, dtype=np.int64)[::-1]
+        monkeypatch.setattr(_trace_fetch, "FETCH_BATCH_BYTES", 3 * 5 * segy_file.spec.trace.dtype.itemsize)
+        indexer = segy_file.trace
+        with patch.object(type(indexer), "fetch", wraps=indexer.fetch) as fetch:
+            order, traces, raw_headers = fetch_traces(segy_file, indices, keep_raw_headers=True)
+        assert [len(call.args[0]) for call in fetch.call_args_list] == [5, 5, 1]
+        assert_array_equal(raw_headers, segy_file.header.fetch(indices[order], raw=True))
         assert_array_equal(traces["data"], segy_file.trace[indices[order].tolist()].sample)
 
 
@@ -310,7 +296,7 @@ class TestRangeBuffers:
         assert_array_equal(order, np.argsort(indices, kind="stable"))
         assert_array_equal(traces["header"], expected.header)
         assert_array_equal(traces["data"], expected.sample)
-        assert_array_equal(fetch_trace_headers(segy_file, (2, 18)), ref_traces[2:18].header)
+        assert_array_equal(fetch_trace_headers(segy_file, (2, 18)), ref_traces.header[2:18])
 
     @pytest.mark.parametrize(
         "wrap",
@@ -326,7 +312,7 @@ class TestRangeBuffers:
         monkeypatch: pytest.MonkeyPatch,
         wrap: Callable[[bytes], Buffer],
     ) -> None:
-        """``fetch_traces`` and ``fetch_trace_headers`` accept PEP 688 buffers and pass ``coalesce_adjacent=False``."""
+        """Trace and header reads accept PEP 688 buffers and keep adjacent requests parallel."""
         path, segy_file, ref_traces = segy_20
         raw = path.read_bytes()
         calls: list[tuple[int, bool]] = []
@@ -341,10 +327,11 @@ class TestRangeBuffers:
             return [wrap(raw[s:e]) for s, e in zip(starts, ends, strict=True)]
 
         monkeypatch.setattr(segy_file, "read_range_buffers", _reader)
+        monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", segy_file.spec.trace.dtype.itemsize)
         monkeypatch.setattr(_trace_fetch, "FETCH_BATCH_BYTES", 2 * segy_file.spec.trace.dtype.itemsize)
-        self._assert_matches(segy_file, ref_traces, np.array([16, 0, 8, 4, 12], dtype=np.int64))
+        self._assert_matches(segy_file, ref_traces, np.array([16, 0, 1, 4, 12], dtype=np.int64))
         assert [count for count, _ in calls[:3]] == [2, 2, 1]
-        assert all(coalesce is False for _, coalesce in calls)
+        assert all(not coalesce for _, coalesce in calls)
 
     def test_real_obstore_backend(self, segy_20: _SegyFixture, monkeypatch: pytest.MonkeyPatch) -> None:
         """Native ``SegyFileWrapper(..., settings=SegyFileSettings(storage_backend='obstore'))`` matches fsspec."""
@@ -352,7 +339,7 @@ class TestRangeBuffers:
         path, segy_file, ref_traces = segy_20
         direct = SegyFileWrapper(path, spec=segy_file.spec, settings=SegyFileSettings(storage_backend="obstore"))
         assert direct.settings.storage_backend == "obstore"
-        monkeypatch.setattr(_trace_fetch, "FETCH_REQUEST_BYTES", 4 * direct.spec.trace.dtype.itemsize)
+        monkeypatch.setattr(_trace_fetch, "FETCH_BATCH_BYTES", 3 * 4 * direct.spec.trace.dtype.itemsize)
         self._assert_matches(direct, ref_traces, np.array([17, 1, 2, 11, 5, 19], dtype=np.int64))
 
 

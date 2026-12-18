@@ -7,6 +7,7 @@ import logging
 from typing import TYPE_CHECKING
 
 import numpy as np
+from dask.array import map_blocks
 from dask.array.core import normalize_chunks
 from segy.schema import ScalarType as SegyScalarType
 
@@ -70,13 +71,12 @@ def build_mdio_header_type(segy_spec: SegySpec) -> StructuredType:
 def resolve_projected_header_dtype(
     source_dtype: np.dtype[Any],
     segy_spec: SegySpec,
-) -> tuple[list[str], np.dtype[Any]]:
-    """Validate MDIO header fields against ``segy_spec`` and return ``(target_names, target_dtype)``."""
-    spec_header_dtype = segy_spec.trace.header.dtype
-    target_names = list(spec_header_dtype.names or ())
-
+) -> np.dtype[Any]:
+    """Validate MDIO header fields and return the packed export dtype in spec order."""
+    # Use the ingestion dtype so IBM32 fields reach SegyFactory as decoded floats.
+    target_dtype = to_numpy_dtype(build_mdio_header_type(segy_spec))
     source_names = source_dtype.names or ()
-    missing = [name for name in target_names if name not in source_names]
+    missing = [name for name in target_dtype.names or () if name not in source_names]
     if missing:
         msg = (
             f"SegySpec requires trace header fields not present in MDIO: {missing}. "
@@ -84,31 +84,17 @@ def resolve_projected_header_dtype(
         )
         raise ValueError(msg)
 
-    # The export target must equal the dtype the headers were stored with at ingest, so route
-    # through the same builder. That keeps ibm32 fields as float32, which flows into
-    # SegyFactory.create_traces for IBM encoding instead of re-truncating to the raw uint32 slot.
-    target_dtype = to_numpy_dtype(build_mdio_header_type(segy_spec))
-    return target_names, target_dtype
+    return target_dtype
 
 
-def _project_fields(
-    arr: NDArray[Any],
-    target_names: list[str],
-    target_dtype: np.dtype[Any],
-) -> NDArray[Any]:
-    """Copy ``target_names`` from structured array ``arr`` into a packed ``target_dtype`` array."""
-    out = np.empty(arr.shape, dtype=target_dtype)
-    for name in target_names:
-        out[name] = arr[name]
-    return out
-
-
-def project_headers_array(headers: NDArray[Any], segy_spec: SegySpec) -> NDArray[Any]:
-    """Project a NumPy structured array of MDIO trace headers onto ``segy_spec`` layout."""
-    target_names, target_dtype = resolve_projected_header_dtype(headers.dtype, segy_spec)
+def project_headers_array(headers: NDArray[Any], target_dtype: np.dtype[Any]) -> NDArray[Any]:
+    """Project a NumPy block onto a previously validated SEG-Y header layout."""
     if headers.dtype == target_dtype:
         return headers
-    return _project_fields(headers, target_names, target_dtype)
+    out = np.empty(headers.shape, dtype=target_dtype)
+    for name in target_dtype.names or ():
+        out[name] = headers[name]
+    return out
 
 
 def project_headers_to_segy_spec(headers: DaskArray, segy_spec: SegySpec) -> DaskArray:
@@ -129,18 +115,16 @@ def project_headers_to_segy_spec(headers: DaskArray, segy_spec: SegySpec) -> Das
     Raises:  # noqa: DOC502
         ValueError: If SegySpec requests header fields that do not exist in MDIO headers.
     """
-    target_names, target_dtype = resolve_projected_header_dtype(headers.dtype, segy_spec)
+    target_dtype = resolve_projected_header_dtype(headers.dtype, segy_spec)
 
     # Don't actually project if the dtype is already the same as the target dtype.
     if headers.dtype == target_dtype:
         return headers
 
-    return headers.map_blocks(
-        _project_fields,
-        target_names=target_names,
-        target_dtype=target_dtype,
-        dtype=target_dtype,
+    projected: DaskArray = map_blocks(  # type: ignore[no-untyped-call]
+        project_headers_array, headers, target_dtype=target_dtype, dtype=target_dtype
     )
+    return projected
 
 
 def find_trailing_ones_index(dim_blocks: tuple[int, ...]) -> int:

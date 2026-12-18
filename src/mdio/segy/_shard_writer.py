@@ -21,7 +21,6 @@ import numpy as np
 
 from mdio.segy._obstore import get_obstore
 from mdio.segy._obstore import get_obstore_loop
-from mdio.segy._obstore import is_obstore_not_found
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -242,9 +241,9 @@ class ShardColumn:
             for path in closing:
                 try:
                     obstore_mod.delete(self._layout.object_store, path)
+                except (FileNotFoundError, obstore_mod.exceptions.NotFoundError):
+                    continue
                 except Exception as cleanup_error:
-                    if is_obstore_not_found(cleanup_error):
-                        continue
                     exc.add_note(f"Failed to roll back shard {path!r}: {cleanup_error}")
             raise
         finally:
