@@ -164,7 +164,7 @@ def mypy(session: Session) -> None:
     """Type-check using mypy."""
     args = session.posargs or ["src", "tests", "docs/conf.py"]
     session_install_uv(session)
-    session_install_uv_package(session, ["mypy", "pytest"])
+    session_install_uv_package(session, ["mypy", "pytest", "obstore"])
     session.run("mypy", *args)
     if not session.posargs:
         session.run("mypy", f"--python-executable={sys.executable}", "noxfile.py")
@@ -175,7 +175,17 @@ def tests(session: Session) -> None:
     """Run the test suite."""
     session_install_uv(session)
     session_install_uv_package(
-        session, ["coverage[toml]", "pytest", "pygments", "pytest-dependency", "s3fs", "distributed", "zfpy==1.0.1"]
+        session,
+        [
+            "coverage[toml]",
+            "pytest",
+            "pygments",
+            "pytest-dependency",
+            "s3fs",
+            "distributed",
+            "zfpy==1.0.1",
+            "obstore",
+        ],
     )
 
     try:

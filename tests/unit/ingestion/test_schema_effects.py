@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.templates.types import CoordinateSpec
 from mdio.ingestion.schema import DimensionSpec
@@ -75,6 +77,17 @@ class TestInsertTraceDimEffect:
         # Coordinates are unchanged by duplicate handling.
         assert result.coordinates[0].dimensions == ("shot_point", "cable", "channel")
 
+    def test_insert_trace_preserves_shard_rank(self) -> None:
+        """The inserted trace dimension gets a one-chunk shard extent."""
+        schema = _schema().model_copy(update={"shard_shape": (16, 2, 256, 4096)})
+        result = InsertTraceDimEffect(chunksize=1).apply(schema)
+        assert result.shard_shape == (16, 2, 256, 1, 4096)
+
+    def test_insert_trace_rejects_zero_chunksize(self) -> None:
+        """Re-validation catches non-positive trace chunk sizes immediately."""
+        with pytest.raises(ValueError, match="chunk_shape.*must contain positive integers or -1"):
+            InsertTraceDimEffect(chunksize=0).apply(_schema())
+
 
 class TestCollapseToTraceEffect:
     """CollapseToTraceEffect collapses spatial dims into a single trace dim."""
@@ -104,3 +117,19 @@ class TestCollapseToTraceEffect:
         result = CollapseToTraceEffect(chunksize=64, collapse_dims=()).apply(_schema())
         assert [d.name for d in result.dimensions] == ["shot_point", "cable", "channel", "time"]
         assert result.chunk_shape == (8, 1, 128, 2048)
+
+    def test_collapse_preserves_shard_rank(self) -> None:
+        """Collapsed shard extents move with their dimensions; trace uses the override size."""
+        schema = _schema().model_copy(update={"shard_shape": (16, 2, 256, 4096)})
+        result = CollapseToTraceEffect(chunksize=64, collapse_dims=("channel",)).apply(schema)
+        assert result.shard_shape == (16, 2, 64, 4096)
+
+    def test_collapse_rejects_none_chunksize_when_replacing_dims(self) -> None:
+        """Collapsing dimensions without a trace chunksize raises instead of injecting ``None``."""
+        with pytest.raises(ValueError, match="chunksize must be provided"):
+            CollapseToTraceEffect(chunksize=None, collapse_dims=("channel",)).apply(_schema())
+
+    def test_collapse_rejects_zero_chunksize(self) -> None:
+        """Re-validation catches non-positive trace chunk sizes immediately."""
+        with pytest.raises(ValueError, match="chunk_shape.*must contain positive integers or -1"):
+            CollapseToTraceEffect(chunksize=0, collapse_dims=("channel",)).apply(_schema())

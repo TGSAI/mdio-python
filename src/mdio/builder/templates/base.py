@@ -13,6 +13,9 @@ from mdio.builder.formatting_html import template_repr_html
 from mdio.builder.schemas import compressors
 from mdio.builder.schemas.chunk_grid import RegularChunkGrid
 from mdio.builder.schemas.chunk_grid import RegularChunkShape
+from mdio.builder.schemas.chunk_grid import resolve_chunk_shape
+from mdio.builder.schemas.chunk_grid import validate_layout
+from mdio.builder.schemas.chunk_grid import validate_shape
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.schemas.dtype import StructuredType
 from mdio.builder.schemas.v1.units import AllUnitModel
@@ -22,10 +25,19 @@ from mdio.builder.templates.types import CoordinateSpec
 from mdio.builder.templates.types import DimCoordinateTypes
 
 if TYPE_CHECKING:
+    from typing import Self
+
     from mdio.builder.schemas.v1.dataset import Dataset
     from mdio.builder.templates.types import SeismicDataDomain
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_unit(name: str, unit: object) -> None:
+    """Check units supplied by callers without static type checking."""
+    if not isinstance(unit, AllUnitModel):
+        msg = f"Unit {unit} for {name!r} is not an instance of `AllUnitModel`"
+        raise ValueError(msg)
 
 
 class AbstractDatasetTemplate(ABC):
@@ -47,6 +59,10 @@ class AbstractDatasetTemplate(ABC):
         self._physical_coord_names: tuple[str, ...] = ()
         self._logical_coord_names: tuple[str, ...] = ()
         self._var_chunk_shape: tuple[int, ...] = ()
+        self._var_shard_shape: tuple[int, ...] | None = None
+        # Temporary default sharded layout hooks; expected to be removed as sharded pipelines stabilize.
+        self._default_sharded_chunk_shape: tuple[int, ...] | None = None
+        self._default_sharded_shard_shape: tuple[int, ...] | None = None
         self.synthesize_missing_dims: tuple[str, ...] = ()
 
         self._builder: MDIODatasetBuilder | None = None
@@ -65,6 +81,7 @@ class AbstractDatasetTemplate(ABC):
             f"physical_coord_names={self._physical_coord_names}, "
             f"logical_coord_names={self._logical_coord_names}, "
             f"var_chunk_shape={self._var_chunk_shape}, "
+            f"var_shard_shape={self._var_shard_shape}, "
             f"dim_sizes={self._dim_sizes}, "
             f"units={self._units}, "
             f"crs={self.crs!r})"
@@ -207,10 +224,8 @@ class AbstractDatasetTemplate(ABC):
 
     def add_units(self, units: dict[str, AllUnitModel]) -> None:
         """Add an arbitrary number of units to the template, extending the existing ones."""
-        for unit in units.values():
-            if not isinstance(unit, AllUnitModel):
-                msg = f"Unit {unit} is not an instance of `AllUnitModel`"
-                raise ValueError(msg)
+        for name, unit in units.items():
+            _validate_unit(name, unit)
         self._units |= units
 
     def _validate_declared_coordinate_specs(self) -> None:
@@ -306,32 +321,67 @@ class AbstractDatasetTemplate(ABC):
         return self._physical_coord_names + self._logical_coord_names
 
     @property
-    def full_chunk_shape(self) -> tuple[int, ...]:
-        """Returns the chunk shape for the variables."""
-        # If dimension sizes are not set yet, return the stored shape as-is
-        if len(self._dim_sizes) != len(self._dim_names):
-            return self._var_chunk_shape
+    def configured_chunk_shape(self) -> tuple[int, ...]:
+        """Return the size-independent chunk configuration, preserving ``-1`` for full axes.
 
-        # Expand -1 values to full dimension sizes
-        return tuple(
-            dim_size if chunk_size == -1 else chunk_size
-            for chunk_size, dim_size in zip(self._var_chunk_shape, self._dim_sizes, strict=False)
-        )
+        Override this property to customize chunking for ingestion.
+        It must not depend on the sizes of a previous build.
+        """
+        return self._var_chunk_shape
+
+    @property
+    def full_chunk_shape(self) -> tuple[int, ...]:
+        """Return the configured chunk shape expanded against known dimension sizes."""
+        shape = self.configured_chunk_shape
+        if len(self._dim_sizes) != len(self._dim_names):
+            return shape
+        return resolve_chunk_shape(shape, self._dim_sizes)
 
     @full_chunk_shape.setter
     def full_chunk_shape(self, shape: tuple[int, ...]) -> None:
         """Sets the chunk shape for the variables."""
-        if len(shape) != len(self._dim_names):
-            msg = f"Chunk shape {shape} has {len(shape)} dimensions, expected {len(self._dim_names)}"
-            raise ValueError(msg)
-
-        # Validate that all values are positive integers or -1
-        for chunk_size in shape:
-            if chunk_size != -1 and chunk_size <= 0:
-                msg = f"Chunk size must be positive integer or -1, got {chunk_size}"
-                raise ValueError(msg)
-
+        validate_shape(shape, "chunk_shape", expected_ndim=len(self._dim_names))
         self._var_chunk_shape = shape
+
+    @property
+    def full_shard_shape(self) -> tuple[int, ...] | None:
+        """Returns the shard shape for the variables, or None when disabled."""
+        return self._var_shard_shape
+
+    @full_shard_shape.setter
+    def full_shard_shape(self, shape: tuple[int, ...] | None) -> None:
+        """Sets the shard shape for the variables."""
+        if shape is not None:
+            validate_shape(shape, "shard_shape", expected_ndim=len(self._dim_names))
+        self._var_shard_shape = shape
+
+    def use_sharded_layout(self) -> Self:
+        """Apply this template's suggested inner chunk and shard shapes.
+
+        .. note::
+            Temporary API: this method and the default sharded shape attributes
+            (``_default_sharded_chunk_shape`` and ``_default_sharded_shard_shape``) are expected
+            to be removed as the new sharded pipelines stabilize.
+
+        Returns:
+            This template instance with ``full_chunk_shape`` and ``full_shard_shape`` updated.
+
+        Raises:
+            ValueError: If this template does not define a default sharded layout or its
+                configured shapes are invalid.
+        """
+        chunks = self._default_sharded_chunk_shape
+        shards = self._default_sharded_shard_shape
+        if chunks is None or shards is None:
+            msg = (
+                f"Template {self.name!r} does not define a default sharded layout; "
+                "set `full_chunk_shape` and `full_shard_shape` explicitly."
+            )
+            raise ValueError(msg)
+        validate_layout(chunks, shards, len(self._dim_names))
+        self._var_chunk_shape = chunks
+        self._var_shard_shape = shards
+        return self
 
     @property
     @abstractmethod

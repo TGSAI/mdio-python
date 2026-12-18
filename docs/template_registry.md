@@ -41,6 +41,23 @@ template = get_template("Seismic2DPostStackDepth")
 # Use/modify template freely — it’s your copy
 ```
 
+### Opt into the suggested sharded layout (experimental)
+
+To fetch a built-in template configured with its suggested Zarr v3 inner chunk and shard
+shapes (for use with `client="obstore"` or sharded fsspec I/O), pass `sharded=True`:
+
+```python
+from mdio.builder.template_registry import get_template
+
+template = get_template("PostStack3DTime", sharded=True)
+```
+
+```{note}
+The `sharded` parameter, `use_sharded_layout()`, and the underlying template
+`_default_sharded_chunk_shape` / `_default_sharded_shard_shape` attributes are temporary
+and expected to be removed as the new sharded pipelines stabilize.
+```
+
 ### List available templates
 
 ```python

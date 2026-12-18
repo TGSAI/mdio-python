@@ -17,7 +17,7 @@ from mdio.ingestion.coordinates import populate_dim_coordinates
 from mdio.ingestion.coordinates import populate_non_dim_coordinates
 
 if TYPE_CHECKING:
-    from segy.arrays import HeaderArray as SegyHeaderArray
+    import numpy as np
     from xarray import Dataset as xr_Dataset
 
     from mdio.builder.templates.base import AbstractDatasetTemplate
@@ -43,7 +43,7 @@ SPATIAL_UNIT_KEYS = [
 def populate_coordinates(
     dataset: xr_Dataset,
     grid: Grid,
-    coords: dict[str, SegyHeaderArray],
+    coords: dict[str, np.ndarray],
     spatial_coordinate_scalar: int,
 ) -> tuple[xr_Dataset, list[str]]:
     """Populate dim and non-dim coordinates in the xarray dataset and write to Zarr.
@@ -59,7 +59,7 @@ def populate_coordinates(
     Returns:
         Xarray dataset with filled coordinates and updated variables to drop after writing
     """
-    drop_vars_delayed = []
+    drop_vars_delayed: list[str] = []
     dataset, drop_vars_delayed = populate_dim_coordinates(dataset, grid, drop_vars_delayed=drop_vars_delayed)
 
     dataset, drop_vars_delayed = populate_non_dim_coordinates(

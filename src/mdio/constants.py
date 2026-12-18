@@ -1,10 +1,15 @@
 """Constant values used across MDIO."""
 
 from enum import IntEnum
+from typing import Final
+from typing import Literal
 
 import numpy as np
 
 from mdio.builder.schemas.dtype import ScalarType
+
+OBSTORE_CLIENT: Final[Literal["obstore"]] = "obstore"
+SEGY_INGEST_INCOMPLETE: Final = "_mdio_segy_ingest_incomplete"
 
 
 class ZarrFormat(IntEnum):

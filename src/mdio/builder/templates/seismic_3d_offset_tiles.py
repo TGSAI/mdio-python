@@ -27,6 +27,8 @@ class Seismic3DOffsetTilesTemplate(AbstractDatasetTemplate):
         self._physical_coord_names = ("cdp_x", "cdp_y")
         self._logical_coord_names = ()
         self._var_chunk_shape = (4, 4, 6, 6, 4096)
+        self._default_sharded_chunk_shape = (4, 4, 6, 6, 512)
+        self._default_sharded_shard_shape = (16, 16, 6, 6, 1024)
 
     @property
     def _name(self) -> str:

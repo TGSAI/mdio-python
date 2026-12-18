@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from typing import TYPE_CHECKING
 
 import numpy as np
 from segy.config import SegyFileSettings
+from zarr.storage import ObjectStore as ZarrObjectStore
 
 from mdio.api.io import _normalize_path
+from mdio.builder.xarray_builder import validate_zarr_v3_for_sharding
 from mdio.converters.exceptions import GridTraceCountError
 from mdio.core.grid import Grid
 from mdio.ingestion.dataset_factory import build_mdio_dataset
@@ -20,19 +23,27 @@ from mdio.ingestion.segy.coordinates import resolve_units
 from mdio.ingestion.segy.index_strategies import IndexStrategyRegistry
 from mdio.ingestion.segy.raw_headers import build_raw_header_variables
 from mdio.ingestion.segy.reader import read_index_headers
-from mdio.ingestion.segy.serializer import serialize_to_mdio
+from mdio.ingestion.segy.serializer import extract_non_dim_coords
+from mdio.ingestion.segy.serializer import stage_mdio
 from mdio.ingestion.segy.validation import validate_spec_in_template
+from mdio.segy import blocked_io
+from mdio.segy._obstore import obstore_url
+from mdio.segy._obstore import resolve_mdio_store
+from mdio.segy._obstore import resolve_obstore_client
+from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy.file import get_segy_file_info
 from mdio.segy.geometry import validate_overrides_for_template
 from mdio.segy.utilities import build_mdio_header_type
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from segy.config import SegyHeaderOverrides
     from segy.schema import SegySpec
     from upath import UPath
 
+    from mdio.api.io import MDIOStore
     from mdio.builder.templates.base import AbstractDatasetTemplate
     from mdio.core.dimension import Dimension
     from mdio.ingestion.schema import ResolvedSchema
@@ -42,24 +53,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _resolve_output_path(output_path: UPath | Path | str, overwrite: bool) -> UPath:
+def _resolve_output_path(output_path: UPath | Path | str, overwrite: bool, *, use_obstore: bool = False) -> MDIOStore:
     """Normalize output path and verify overwrite policy.
 
     Args:
         output_path: Output location path.
         overwrite: Whether to allow overwriting an existing directory.
+        use_obstore: Use native cloud storage for both the overwrite check and subsequent writes.
 
     Returns:
-        Normalized output path.
+        Normalized output path or configured native store.
 
     Raises:
         FileExistsError: If output path exists and overwrite is False.
     """
     output_path = _normalize_path(output_path)
-    if not overwrite and output_path.exists():
+    store = resolve_mdio_store(output_path, read_only=False) if use_obstore else output_path
+    if overwrite:
+        return store
+    exists = any(store.store.list(chunk_size=1)) if isinstance(store, ZarrObjectStore) else store.exists()
+    if exists:
         err = f"Output location '{output_path.as_posix()}' exists. Set `overwrite=True` if intended."
         raise FileExistsError(err)
-    return output_path
+    return store
 
 
 def _verify_calculated_dimensions(
@@ -98,13 +114,18 @@ def _build_grid(dimensions: list[Dimension], indexed_headers: np.ndarray, num_tr
         Built and validated ingestion grid.
 
     Raises:
+        RuntimeError: If grid construction did not produce a live mask.
         GridTraceCountError: If live trace count does not match expected trace count.
     """
     grid = Grid(dims=dimensions)
     grid_density_qc(grid, num_traces)
     grid.build_map(indexed_headers)
 
-    live_trace_count = int(np.sum(grid.live_mask))
+    mask = grid.live_mask
+    if mask is None:
+        msg = "Missing live mask after SEG-Y grid construction."
+        raise RuntimeError(msg)
+    live_trace_count = sum(int(np.count_nonzero(mask.blocks[idx])) for idx in np.ndindex(*mask.cdata_shape))
     if live_trace_count != num_traces:
         for dim_name in grid.dim_names:
             logger.warning("%s min: %s max: %s", dim_name, grid.get_min(dim_name), grid.get_max(dim_name))
@@ -112,6 +133,30 @@ def _build_grid(dimensions: list[Dimension], indexed_headers: np.ndarray, num_tr
         raise GridTraceCountError(live_trace_count, num_traces)
 
     return grid
+
+
+def _validate_ingest_schema(
+    schema: ResolvedSchema,
+    *,
+    use_obstore: bool,
+) -> bool:
+    """Fail fast on schema/store mismatches before scanning SEG-Y headers."""
+    if schema.shard_shape is not None:
+        validate_zarr_v3_for_sharding(schema.default_variable_name)
+    elif use_obstore:
+        warn_unsharded_obstore_fallback("ingestion", "Zarr writes")
+        return False
+    return use_obstore
+
+
+def _resolve_segy_input_settings(input_path: UPath, *, use_obstore: bool) -> tuple[str, SegyFileSettings]:
+    """Resolve SEG-Y input URL and explicit backend settings once for ingestion."""
+    settings = SegyFileSettings(
+        storage_backend="obstore" if use_obstore else "fsspec",
+        storage_options=dict(input_path.storage_options),
+    )
+    url = obstore_url(input_path) if use_obstore else input_path.as_posix()
+    return url, settings
 
 
 def segy_to_mdio(  # noqa: PLR0913
@@ -122,6 +167,7 @@ def segy_to_mdio(  # noqa: PLR0913
     overwrite: bool = False,
     grid_overrides: GridOverrides | None = None,
     segy_header_overrides: SegyHeaderOverrides | None = None,
+    client: Literal["obstore"] | None = None,
 ) -> None:
     """Convert SEG-Y file to MDIO dataset.
 
@@ -133,33 +179,43 @@ def segy_to_mdio(  # noqa: PLR0913
         overwrite: Whether to overwrite existing output.
         grid_overrides: Grid override configuration.
         segy_header_overrides: Specific header overrides.
+        client: ``None`` uses fsspec. ``"obstore"`` uses native storage options for SEG-Y
+            reads and cloud MDIO writes, with streaming writes for eligible Zarr v3 shards.
 
     Raises:  # noqa: DOC502
+        RuntimeError: If grid construction did not produce a trace map or mask.
         FileExistsError: If output path exists and overwrite is False.
-        ValueError: If required fields are missing or required calculated dimensions are missing.
+        ImportError: If ``client="obstore"`` is requested without ``obstore`` installed.
+        ValueError: If ``client`` is unsupported, required fields are missing, or required
+            calculated dimensions are missing.
         GridTraceCountError: If built grid live trace count does not match SEG-Y file trace count.
     """
+    use_obstore = resolve_obstore_client(client)
+
     validate_overrides_for_template(grid_overrides, mdio_template)
     validate_spec_in_template(segy_spec, mdio_template)
 
-    input_path = _normalize_path(input_path)
-    output_path = _resolve_output_path(output_path, overwrite)
+    # Grid overrides are SEG-Y specific: the registry maps them to a schema reshape that the
+    # format-agnostic resolver then applies. Resolve before file I/O so invalid shard/format
+    # configurations fail fast before scanning SEG-Y headers.
+    schema_effect = IndexStrategyRegistry().schema_effect(grid_overrides)
+    schema = SchemaResolver().resolve(mdio_template, schema_effect)
+    direct_shard_writes = _validate_ingest_schema(schema, use_obstore=use_obstore)
 
+    input_path = _normalize_path(input_path)
+    output_store = _resolve_output_path(output_path, overwrite, use_obstore=use_obstore)
+
+    segy_url, segy_settings = _resolve_segy_input_settings(input_path, use_obstore=use_obstore)
     segy_file_kwargs: SegyFileArguments = {
-        "url": input_path.as_posix(),
+        "url": segy_url,
         "spec": segy_spec,
-        "settings": SegyFileSettings(storage_options=input_path.storage_options),
+        "settings": segy_settings,
         "header_overrides": segy_header_overrides,
     }
     segy_file_info = get_segy_file_info(segy_file_kwargs)
 
     spatial_unit = get_spatial_coordinate_unit(segy_file_info)
     units = resolve_units(mdio_template, spatial_unit)
-
-    # Grid overrides are SEG-Y specific: the registry maps them to a schema reshape that the
-    # format-agnostic resolver then applies.
-    schema_effect = IndexStrategyRegistry().schema_effect(grid_overrides)
-    schema = SchemaResolver().resolve(mdio_template, schema_effect)
 
     indexed_headers, dimensions = read_index_headers(
         segy_file_kwargs=segy_file_kwargs,
@@ -172,9 +228,12 @@ def segy_to_mdio(  # noqa: PLR0913
     _verify_calculated_dimensions(schema, dimensions, mdio_template.name)
 
     grid = _build_grid(dimensions, indexed_headers, segy_file_info.num_traces)
+    non_dim_coords = extract_non_dim_coords(schema, indexed_headers)
+    # Release the full header table before staging/writing so worker pools have full host RAM.
+    del indexed_headers
 
     header_dtype = build_mdio_header_type(segy_spec)
-    extra_variables = build_raw_header_variables(schema)
+    extra_variables = build_raw_header_variables(schema, sizes=grid.shape)
     mdio_ds = build_mdio_dataset(
         schema=schema,
         sizes=grid.shape,
@@ -184,12 +243,21 @@ def segy_to_mdio(  # noqa: PLR0913
     )
     add_grid_override_to_metadata(dataset=mdio_ds, grid_overrides=grid_overrides)
 
-    serialize_to_mdio(
+    stage_mdio(
         mdio_ds=mdio_ds,
         grid=grid,
-        indexed_headers=indexed_headers,
-        schema=schema,
+        non_dim_coords=non_dim_coords,
         file_info=segy_file_info,
+        output_path=output_store,
+    )
+    # Only the compressed trace map needs to survive into the bulk transfer.
+    grid_map = grid.trace_map
+    del grid, non_dim_coords, mdio_ds
+    gc.collect()
+    blocked_io.to_zarr(
         segy_file_kwargs=segy_file_kwargs,
-        output_path=output_path,
+        output_path=output_store,
+        grid_map=grid_map,
+        data_variable_name=schema.default_variable_name,
+        direct_shard_writes=direct_shard_writes,
     )

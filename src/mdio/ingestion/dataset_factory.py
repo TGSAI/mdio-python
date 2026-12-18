@@ -51,19 +51,6 @@ def _chunk_variable(ds: Dataset, target_variable_name: str) -> None:
     ds.variables[index].metadata.chunk_grid = chunk_grid
 
 
-def _resolve_chunks(chunk_shape: tuple[int, ...], sizes: tuple[int, ...]) -> tuple[int, ...]:
-    """Resolve chunk shapes by substituting -1 with actual sizes.
-
-    Args:
-        chunk_shape: Configured chunk shape.
-        sizes: Actual sizes of each dimension.
-
-    Returns:
-        tuple[int, ...]: Resolved chunk shape.
-    """
-    return tuple(size if chunk_size == -1 else chunk_size for chunk_size, size in zip(chunk_shape, sizes, strict=True))
-
-
 def _create_dataset_builder(schema: ResolvedSchema) -> MDIODatasetBuilder:
     """Create and initialize the MDIODatasetBuilder with attributes.
 
@@ -145,6 +132,10 @@ def _add_trace_mask_and_headers(
 
     if header_dtype is not None:
         chunk_grid = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=resolved_chunks[:-1]))
+        # NOTE: headers are intentionally NOT sharded. They use a structured (void) dtype, and
+        # Zarr's sharding partial-encode path tries to hash the void fill value
+        # (TypeError: unhashable 'writeable void-scalar'). Headers are also tiny relative to the
+        # sample cube, so sharding them has little upside. Sharding applies to the data variable.
         builder.add_variable(
             name="headers",
             dimensions=spatial_dim_names,
@@ -158,7 +149,7 @@ def _add_trace_mask_and_headers(
 def _add_main_and_extra_variables(
     builder: MDIODatasetBuilder,
     schema: ResolvedSchema,
-    resolved_chunks: tuple[int, ...],
+    chunk_grid: RegularChunkGrid,
     units: dict[str, AllUnitModel],
     extra_variables: list[dict[str, Any]],
 ) -> None:
@@ -167,14 +158,13 @@ def _add_main_and_extra_variables(
     Args:
         builder: MDIO dataset builder.
         schema: Resolved schema.
-        resolved_chunks: Resolved chunk shapes.
+        chunk_grid: Resolved chunk (and optional shard) grid for the primary data variable.
         units: Dictionary mapping coordinate/dimension names to AllUnitModel.
         extra_variables: Optional list of additional variables.
     """
     compressor = compressors.Blosc(cname=compressors.BloscCname.zstd)
     coordinate_names = [coord.name for coord in schema.coordinates]
 
-    chunk_grid = RegularChunkGrid(configuration=RegularChunkShape(chunk_shape=resolved_chunks))
     builder.add_variable(
         name=schema.default_variable_name,
         dimensions=tuple(dim.name for dim in schema.dimensions),
@@ -222,7 +212,8 @@ def build_mdio_dataset(
     units = units or {}
     extra_variables = extra_variables or []
 
-    resolved_chunks = _resolve_chunks(schema.chunk_shape, sizes)
+    data_chunk_grid = RegularChunkGrid.resolved(schema.chunk_shape, schema.shard_shape, sizes)
+    resolved_chunks = data_chunk_grid.configuration.chunk_shape
     builder = _create_dataset_builder(schema)
 
     _add_dimensions_and_coordinates(
@@ -242,7 +233,7 @@ def build_mdio_dataset(
     _add_main_and_extra_variables(
         builder=builder,
         schema=schema,
-        resolved_chunks=resolved_chunks,
+        chunk_grid=data_chunk_grid,
         units=units,
         extra_variables=extra_variables,
     )
