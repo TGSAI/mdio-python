@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 import numpy as np
-from dask.array import Array as DaskArray
 
 from mdio.core.indexing import ChunkIterator
 
@@ -78,7 +77,7 @@ class _ShardTaskPlanner:
     """Stream independently verifiable shard tasks in C order."""
 
     trace_mask: zarr_Array[Any] | NDArray[np.bool_]
-    selection_mask: NDArray[np.bool_] | DaskArray | zarr_Array[Any] | None
+    selection_mask: NDArray[np.bool_] | None
     shards: tuple[int, ...]
     window_bytes: int = _MASK_READ_WINDOW_BYTES
 
@@ -90,10 +89,6 @@ class _ShardTaskPlanner:
             raise ValueError(msg)
         if not all(shape):
             return
-        if isinstance(selection, DaskArray):
-            # Evaluate arbitrary lazy Dask selections once on local threads so chunks spanning
-            # multiple planning windows are never re-evaluated or sent to an ambient client.
-            selection = np.asarray(selection.compute(scheduler="threads"), dtype=np.bool_)  # type: ignore[no-untyped-call]
 
         chunks = getattr(self.trace_mask, "chunks", None)
         window_shape = _window_shape(shape, self.shards, chunks, self.window_bytes)

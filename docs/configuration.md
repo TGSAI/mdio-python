@@ -81,8 +81,7 @@ A failed export leaves an existing file intact.
 and statistics have been written. Both exporters reject an incomplete store.
 If ingestion fails, re-ingest the source before exporting.
 
-The optional `selection_mask` must match the spatial grid. Boolean `True` and
-nonzero integer values select live traces.
+The optional `selection_mask` must be a boolean array matching the spatial grid.
 
 `client=None` uses local threads even if a default Dask client is active. Passing
 a `distributed.Client` runs both mask and trace computations on that client.

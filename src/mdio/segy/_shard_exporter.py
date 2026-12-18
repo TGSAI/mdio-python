@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-    from dask.array import Array as DaskArray
     from numpy.typing import NDArray
     from segy.factory import SegyFactory
     from segy.schema import SegySpec
@@ -403,7 +402,7 @@ def try_export_sharded_to_segy(
     segy_spec: SegySpec,
     input_path: UPath,
     output_path: Path,
-    selection_mask: NDArray[np.bool_] | DaskArray | zarr_Array[Any] | None = None,
+    selection_mask: NDArray[np.bool_] | None = None,
 ) -> int | None:
     """Attempt direct streaming ``obstore`` export for a Zarr v3 sharded MDIO store.
 

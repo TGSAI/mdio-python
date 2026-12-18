@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-import dask.array as da
 import numpy as np
 import pytest
 import zarr
@@ -289,33 +288,6 @@ class TestShardedExportValidationAndGates:
         mock_stage.assert_not_called()
         mock_fast.assert_not_called()
         assert not output.exists()
-
-    def test_invalid_mask_dtype_rejected_before_staging(self, tmp_path: Path) -> None:
-        """Do not silently turn missing or fractional values into selected traces."""
-        with (
-            patch.object(mdio_converter, "staged_local_segy_path") as stage,
-            pytest.raises(ValueError, match="boolean or integer"),
-        ):
-            mdio_to_segy(_make_3d_spec(), "unused.mdio", tmp_path / "out.sgy", selection_mask=np.array([np.nan]))
-        stage.assert_not_called()
-
-    def test_chunked_mask_is_normalized_lazily(self, tmp_path: Path) -> None:
-        """Chunked Zarr and Dask masks must not be materialized during normalization."""
-        zarr_mask = zarr.create_array(store={}, data=np.array([[0, 2], [1, 0]], dtype=np.uint8), chunks=(1, 1))
-        with (
-            patch.object(zarr.Array, "__array__", side_effect=AssertionError("eager mask conversion")),
-            patch.object(mdio_converter, "_export_with_dask", return_value=0) as export,
-        ):
-            mdio_to_segy(_make_3d_spec(), "unused.mdio", tmp_path / "out.sgy", selection_mask=zarr_mask)
-        assert export.call_args.args[3] is zarr_mask
-
-        dask_mask = da.from_array(np.array([[0, 2], [1, 0]], dtype=np.uint8), chunks=(1, 1))
-        with patch.object(mdio_converter, "_export_with_dask", return_value=0) as export:
-            mdio_to_segy(_make_3d_spec(), "unused.mdio", tmp_path / "out.sgy", selection_mask=dask_mask)
-        normalized = export.call_args.args[3]
-        assert isinstance(normalized, da.Array)
-        assert normalized.dtype == np.bool_
-        np.testing.assert_array_equal(normalized[0].compute(scheduler="threads"), [False, True])
 
     @_REQUIRES_OBSTORE
     @_REQUIRES_PWRITE

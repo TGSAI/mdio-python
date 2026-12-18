@@ -4,18 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
-from unittest.mock import patch
 
-import dask.array as da
 import numpy as np
-import zarr
-from dask.delayed import delayed
 
 from mdio.segy._export_plan import _ShardTaskPlanner
 
 if TYPE_CHECKING:
-    from typing import Any
-
     import pytest
 
 
@@ -59,52 +53,3 @@ def test_planning_streams_mask_windows() -> None:
     remaining = list(tasks)
     assert len(remaining) == 15
     assert first.live_traces + sum(task.live_traces for task in remaining) == live.size
-
-
-def test_lazy_dask_selection_evaluated_once_across_windows() -> None:
-    """A Dask chunk spanning multiple planning windows must execute only once."""
-    live = np.ones((4, 4), dtype=bool)
-    upper = np.zeros((4, 4), dtype=bool)
-    upper[:2] = True
-    evaluations = 0
-
-    def selection() -> np.ndarray:
-        nonlocal evaluations
-        evaluations += 1
-        return upper if evaluations == 1 else ~upper
-
-    lazy = da.from_delayed(delayed(selection)(), shape=live.shape, dtype=bool)  # type: ignore[no-untyped-call]
-    tasks = list(_ShardTaskPlanner(live, lazy, (2, 2), window_bytes=8))
-    assert evaluations == 1
-    assert sum(task.live_traces for task in tasks) == 8
-    assert [task.shard_spatial for task in tasks] == [(0, 0), (0, 1)]
-    for task in tasks:
-        np.testing.assert_array_equal(task.unpack_mask(), upper[task.spatial_slices])
-
-
-def test_zarr_selection_mask_streams_window_by_window() -> None:
-    """Native Zarr selection masks stay windowed and preserve nonzero integer semantics."""
-    live = np.ones((4, 4), dtype=bool)
-    raw = np.array([[0, 2, 1, 255], [0, 0, 4, 0], [0, 0, 0, 0], [2, 0, 0, 1]], dtype=np.uint8)
-    zarr_mask = zarr.create_array(store={}, data=raw, chunks=(2, 2))
-    reads: list[tuple[slice, ...]] = []
-    real_getitem = zarr.Array.__getitem__
-
-    def spy_getitem(self: zarr.Array[Any], key: tuple[slice, ...]) -> object:
-        if self is zarr_mask:
-            reads.append(key)
-        return real_getitem(self, key)
-
-    with (
-        patch.object(zarr.Array, "__array__", side_effect=AssertionError("eager mask conversion")),
-        patch.object(zarr.Array, "__getitem__", spy_getitem),
-    ):
-        tasks = iter(_ShardTaskPlanner(live, zarr_mask, (2, 2), window_bytes=8))
-        first = next(tasks)
-        assert reads == [(slice(0, 2), slice(0, 4))]
-        all_tasks = [first, *tasks]
-
-    assert reads == [(slice(0, 2), slice(0, 4)), (slice(2, 4), slice(0, 4))]
-    assert sum(task.live_traces for task in all_tasks) == int(np.count_nonzero(raw))
-    for task in all_tasks:
-        np.testing.assert_array_equal(task.unpack_mask(), raw[task.spatial_slices] != 0)

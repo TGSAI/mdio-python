@@ -5,17 +5,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from functools import partial
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-import dask.array as da
 import numpy as np
 import pytest
 import zarr
-from dask.delayed import delayed
 from segy.factory import SegyFactory
 from segy.schema import HeaderField
 from segy.schema import ScalarType
@@ -27,8 +24,6 @@ from mdio import mdio_to_segy
 from mdio import segy_to_mdio
 from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.builder.template_registry import TemplateRegistry
-from mdio.segy import _shard_exporter
-from mdio.segy._export_plan import _ShardTaskPlanner
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 
 try:
@@ -477,59 +472,6 @@ class TestShardedExportParity:
 class TestShardedExportFallbacks:
     """End-to-end dispatch and fallback tests that run across POSIX and Windows."""
 
-    @pytest.mark.parametrize("client", [None, pytest.param("obstore", marks=[_REQUIRES_OBSTORE, _REQUIRES_PWRITE])])
-    def test_uint8_mask_matches_boolean_selection(self, tmp_path: Path, client: Literal["obstore"] | None) -> None:
-        """Every nonzero mask value selects a trace, including even values greater than one."""
-        spec = _make_spec(_3D_FIELDS)
-        _, mdio_dir = _build_mdio(
-            tmp_path,
-            "uint8",
-            spec,
-            header_columns=_make_3d_headers([1, 2], [10, 11]),
-            n_samples=8,
-            template_name="PostStack3DTime",
-            chunk_shape=(1, 1, 4),
-            shard_shape=(2, 2, 8),
-        )
-        mask = np.array([[0, 2], [1, 255]], dtype=np.uint8)
-        control, output = tmp_path / "bool.sgy", tmp_path / "masked.sgy"
-        mdio_to_segy(spec, mdio_dir, control, selection_mask=mask != 0)
-        mdio_to_segy(spec, mdio_dir, output, selection_mask=mask, client=client)
-        assert output.read_bytes() == control.read_bytes()
-        chunked = zarr.create_array(store={}, data=mask, chunks=(1, 2))
-        mdio_to_segy(spec, mdio_dir, output, selection_mask=chunked, client=client)
-        assert output.read_bytes() == control.read_bytes()
-
-    @pytest.mark.parametrize("client", [None, pytest.param("obstore", marks=[_REQUIRES_OBSTORE, _REQUIRES_PWRITE])])
-    def test_evaluates_lazy_selection_once(self, tmp_path: Path, client: Literal["obstore"] | None) -> None:
-        """Both exporters evaluate a lazy Dask selection once, even across multiple planning windows."""
-        spec = _make_spec(_3D_FIELDS)
-        _, mdio_dir = _build_mdio(
-            tmp_path,
-            "snapshot",
-            spec,
-            header_columns=_make_3d_headers(range(1, 5), range(10, 14)),
-            n_samples=8,
-            template_name="PostStack3DTime",
-            chunk_shape=(2, 2, 8),
-            shard_shape=(2, 2, 8),
-        )
-        first = np.eye(4, dtype=bool)
-        evaluations = 0
-
-        def selection() -> np.ndarray:
-            nonlocal evaluations
-            evaluations += 1
-            return first if evaluations == 1 else first[:, ::-1]
-
-        lazy = da.from_delayed(delayed(selection)(), shape=first.shape, dtype=bool)  # type: ignore[no-untyped-call]
-        control, output = tmp_path / "first.sgy", tmp_path / "lazy.sgy"
-        mdio_to_segy(spec, mdio_dir, control, selection_mask=first)
-        with patch.object(_shard_exporter, "_ShardTaskPlanner", partial(_ShardTaskPlanner, window_bytes=8)):
-            mdio_to_segy(spec, mdio_dir, output, selection_mask=lazy, client=client)
-        assert evaluations == 1
-        assert output.read_bytes() == control.read_bytes()
-
     def test_non_default_client_computes_mask_and_blocks(self, tmp_path: Path) -> None:
         """Both graphs use the requested client; a local export ignores the ambient client too."""
         if distributed is None:
@@ -547,7 +489,7 @@ class TestShardedExportFallbacks:
             shard_shape=None,
         )
         local, output = tmp_path / "local.sgy", tmp_path / "distributed.sgy"
-        mask = zarr.create_array(store={}, data=np.full((2, 2), 2, dtype=np.uint8), chunks=(1, 1))
+        mask = np.ones((2, 2), dtype=bool)
         with (
             distributed.Client(  # type: ignore[no-untyped-call]
                 processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None

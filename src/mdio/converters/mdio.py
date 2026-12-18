@@ -29,13 +29,10 @@ except ImportError:
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Any
     from typing import Literal
 
-    from numpy.typing import NDArray
     from segy.schema import SegySpec
     from upath import UPath
-    from zarr import Array as zarr_Array
 
 
 def _resolve_export_client(client: object) -> tuple[bool, distributed.Client | None]:
@@ -45,30 +42,11 @@ def _resolve_export_client(client: object) -> tuple[bool, distributed.Client | N
     return resolve_obstore_client(client), None
 
 
-def _normalize_selection_mask(
-    mask: np.ndarray | da.Array | zarr_Array[Any] | None,
-) -> NDArray[np.bool_] | da.Array | zarr_Array[Any] | None:
-    """Validate mask dtype; normalize NumPy and Dask masks lazily while keeping Zarr arrays native."""
-    if mask is None:
-        return None
-    if mask.dtype.kind not in "biu":
-        msg = f"Selection mask must have boolean or integer dtype, got {mask.dtype}."
-        raise ValueError(msg)
-    if isinstance(mask, np.ndarray):
-        return np.asarray(mask, dtype=bool)
-    if isinstance(mask, da.Array):
-        if mask.dtype == np.bool_:
-            return mask
-        normalized: da.Array = mask.astype(bool)  # type: ignore[no-untyped-call]
-        return normalized
-    return mask
-
-
 def mdio_to_segy(
     segy_spec: SegySpec,
     input_path: UPath | Path | str,
     output_path: UPath | Path | str,
-    selection_mask: np.ndarray | da.Array | zarr_Array[Any] | None = None,
+    selection_mask: np.ndarray | None = None,
     client: distributed.Client | Literal["obstore"] | None = None,
 ) -> None:
     """Convert MDIO file to SEG-Y format.
@@ -85,8 +63,8 @@ def mdio_to_segy(
         segy_spec: The SEG-Y specification to use for the conversion.
         input_path: Store or URL (and cloud options) for MDIO file.
         output_path: Local SEG-Y file, replaced only after the export succeeds.
-        selection_mask: Boolean or integer array selecting traces. Nonzero values select
-            live traces. A shape mismatch or a selection with no live traces raises ``ValueError``.
+        selection_mask: Boolean array selecting traces. A shape mismatch or a selection
+            with no live traces raises ``ValueError``.
         client: Execution/storage client. ``None`` (default) uses the fsspec backend with Dask's
             local threaded scheduler. Pass ``"obstore"`` to opt into the experimental direct
             streaming ``obstore`` exporter for sharded Zarr v3 stores (warns and falls back to
@@ -115,8 +93,6 @@ def mdio_to_segy(
     input_path = _normalize_path(input_path)
     use_obstore, dask_client = _resolve_export_client(client)
 
-    mask = _normalize_selection_mask(selection_mask)
-
     with staged_local_segy_path(local_output_path) as staged_path:
         expected_bytes = None
         if use_obstore:
@@ -124,12 +100,12 @@ def mdio_to_segy(
                 segy_spec=segy_spec,
                 input_path=input_path,
                 output_path=staged_path,
-                selection_mask=mask,
+                selection_mask=selection_mask,
             )
         if expected_bytes is None:
             with TemporaryDirectory(dir=staged_path.parent) as tmp_dir:
                 expected_bytes = _export_with_dask(
-                    segy_spec, input_path, _normalize_path(staged_path), mask, dask_client, tmp_dir
+                    segy_spec, input_path, _normalize_path(staged_path), selection_mask, dask_client, tmp_dir
                 )
 
         _verify_staged_size(staged_path, expected_bytes, distributed_export=dask_client is not None)
@@ -149,7 +125,7 @@ def _export_with_dask(  # noqa: PLR0913
     segy_spec: SegySpec,
     input_path: UPath,
     output_path: UPath,
-    selection_mask: NDArray[np.bool_] | da.Array | zarr_Array[Any] | None,
+    selection_mask: np.ndarray | None,
     dask_client: distributed.Client | None,
     tmp_dir: str,
 ) -> int:
@@ -181,11 +157,7 @@ def _export_with_dask(  # noqa: PLR0913
         if trace_mask.shape != selection_mask.shape:
             msg = "Selection mask and trace mask shapes do not match."
             raise ValueError(msg)
-        if isinstance(selection_mask, (np.ndarray, da.Array)):
-            mask_for_dask: NDArray[np.bool_] | da.Array = selection_mask
-        else:
-            mask_for_dask = da.asarray(selection_mask, chunks=selection_mask.chunks, dtype=bool)  # type: ignore[no-untyped-call]
-        trace_mask = trace_mask & mask_for_dask
+        trace_mask = trace_mask & selection_mask
 
     trace_mask = trace_mask.compute(**compute_kwargs)
     # This handles the case if we are skipping a whole block.
