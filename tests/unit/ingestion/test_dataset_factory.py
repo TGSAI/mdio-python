@@ -8,11 +8,13 @@ import pytest
 from mdio.builder.schemas.dtype import ScalarType
 from mdio.builder.schemas.v1.units import LengthUnitEnum
 from mdio.builder.schemas.v1.units import LengthUnitModel
+from mdio.builder.templates.seismic_2d_poststack import Seismic2DPostStackTemplate
 from mdio.builder.templates.types import CoordinateSpec
 from mdio.converters.type_converter import to_structured_type
 from mdio.ingestion.dataset_factory import build_mdio_dataset
 from mdio.ingestion.schema import DimensionSpec
 from mdio.ingestion.schema import ResolvedSchema
+from mdio.ingestion.schema.resolver import SchemaResolver
 
 
 def _vars_by_name(dataset) -> dict:  # noqa: ANN001
@@ -90,6 +92,21 @@ class TestBuildMdioDataset:
         assert _chunk_shape(variables["amplitude"]) == (2, 3, 4)
         assert _shard_shape(variables["amplitude"]) == (4, 6, 12)
         assert _shard_shape(variables["headers"]) is None
+
+    def test_template_shards_resolve_against_each_dataset_size(self) -> None:
+        """A reused schema rounds full-axis shards up to whole chunks for each dataset."""
+        template = Seismic2DPostStackTemplate("time")
+        template.full_chunk_shape = (32, 128)
+        template.full_shard_shape = (64, -1)
+        schema = SchemaResolver().resolve(template)
+
+        for samples, shard_samples in ((2001, 2048), (300, 384)):
+            dataset = build_mdio_dataset(schema, sizes=(100, samples))
+            amplitude = _vars_by_name(dataset)["amplitude"]
+            assert _chunk_shape(amplitude) == (32, 128)
+            assert _shard_shape(amplitude) == (64, shard_samples)
+
+        assert schema.shard_shape == template.full_shard_shape == (64, -1)
 
     @pytest.mark.parametrize(
         ("shard_shape", "match"),

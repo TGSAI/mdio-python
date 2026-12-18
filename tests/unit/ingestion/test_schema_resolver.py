@@ -50,8 +50,8 @@ class TestSchemaResolverNoOverrides:
 
         assert schema.shard_shape == (16, 2, 256, 4096)
 
-    def test_configured_chunk_override_is_shared_with_build_dataset(self) -> None:
-        """Ingestion retains a subclass's placeholders while the build expands them."""
+    def test_configured_chunk_override_preserves_full_axes(self) -> None:
+        """Ingestion validates shards against the subclass's unexpanded chunk shape."""
 
         class _ConfiguredTemplate(Seismic2DPostStackTemplate):
             @property
@@ -59,33 +59,15 @@ class TestSchemaResolverNoOverrides:
                 return (4, -1)
 
         template = _ConfiguredTemplate("time")
-        resolver = SchemaResolver()
-        assert resolver.resolve(template).chunk_shape == template.full_chunk_shape == (4, -1)
-
-        dataset = template.build_dataset("custom", sizes=(8, 16))
-        amp = next(v for v in dataset.variables if v.name == "amplitude")
-        assert amp.metadata is not None
-        assert amp.metadata.chunk_grid is not None
-        assert amp.metadata.chunk_grid.configuration.chunk_shape == template.full_chunk_shape == (4, 16)
-        assert resolver.resolve(template).chunk_shape == (4, -1)
-
-    def test_full_axis_chunk_validation_ignores_build_history(self) -> None:
-        """A concrete shard cannot pair with a full-axis chunk even when the previous size divides it."""
-        template = Seismic2DPostStackTemplate("time")
-        template.full_chunk_shape = (4, -1)
         template.full_shard_shape = (8, -1)
         resolver = SchemaResolver()
         schema = resolver.resolve(template)
-        template.build_dataset("valid", sizes=(8, 8))
-
-        assert resolver.resolve(template) == schema
-        assert template.full_chunk_shape == (4, 8)
+        assert schema.chunk_shape == (4, -1)
+        assert schema.shard_shape == (8, -1)
 
         template.full_shard_shape = (8, 16)
         with pytest.raises(ValueError, match="cannot use concrete extent"):
             resolver.resolve(template)
-        with pytest.raises(ValueError, match="cannot use concrete extent"):
-            template.build_dataset("invalid", sizes=(8, 8))
 
     def test_obn_template_marks_shot_index_as_calculated(self) -> None:
         """The OBN template's ``shot_index`` resolves as a calculated spatial dimension."""

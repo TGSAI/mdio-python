@@ -125,8 +125,9 @@ are expected to be removed as the new sharded pipelines stabilize.
 
 If your template subclass overrides the `full_chunk_shape` getter, move the
 ingestion layout to `configured_chunk_shape`. Return a size-independent tuple
-with `-1` for full axes. Only the deprecated `build_dataset` method uses the
-legacy getter. Assigning `template.full_chunk_shape` still works as before.
+with `-1` for full axes. Assigning `template.full_chunk_shape` still works as
+before. The deprecated `build_dataset()` method uses the legacy getter and
+does not apply `full_shard_shape`.
 
 Pass `client="obstore"` to **both** `segy_to_mdio` and `mdio_to_segy` to use the
 streaming paths. Sharding alone does not select them. For cloud benchmarks, also
