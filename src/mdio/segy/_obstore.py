@@ -101,6 +101,10 @@ class _ObstoreModule(Protocol):
 
 logger = logging.getLogger(__name__)
 
+# Best-effort guardrail: forking after obstore is loaded is unsupported (callers
+# must use ``spawn``). ``register_at_fork`` cannot prevent deadlocks inside
+# ``os.fork()`` on a multi-threaded parent, C-level ``fork()`` before MDIO pins
+# ``_OBSTORE_PID``, or forks that happen before this module is imported.
 _OBSTORE_PID: int | None = None
 _FORKED_CHILD = False
 _obstore_mod: _ObstoreModule | None = None
@@ -116,7 +120,7 @@ if hasattr(os, "register_at_fork"):
 
 
 def _assert_not_forked() -> None:
-    """Reject a forked child if the parent already initialized obstore's native runtime."""
+    """Best-effort guard rejecting a forked child that inherited obstore; use ``spawn``."""
     if _FORKED_CHILD or (_OBSTORE_PID is not None and os.getpid() != _OBSTORE_PID):
         msg = "Cannot reuse obstore after fork; use spawn for direct I/O."
         raise _ForkedObstoreError(msg)
