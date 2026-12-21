@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
+    from typing import Literal
 
     from segy.config import SegyHeaderOverrides
     from segy.schema import SegySpec
@@ -49,6 +50,7 @@ def segy_to_mdio(  # noqa: PLR0913
     overwrite: bool = False,
     grid_overrides: GridOverrides | dict[str, Any] | None = None,
     segy_header_overrides: SegyHeaderOverrides | None = None,
+    client: Literal["obstore"] | None = None,
 ) -> None:
     """A function that converts a SEG-Y file to an MDIO v1 file.
 
@@ -64,6 +66,8 @@ def segy_to_mdio(  # noqa: PLR0913
             instance; ``dict`` is still accepted (deprecated as of 1.2, planned for removal in
             a future release) but logs a deprecation warning.
         segy_header_overrides: Option to override specific SEG-Y headers during ingestion.
+        client: ``None`` uses fsspec. ``"obstore"`` uses native storage options for SEG-Y
+            reads and cloud MDIO writes, with streaming writes for eligible Zarr v3 shards.
     """
     typed_grid_overrides = _coerce_grid_overrides(grid_overrides)
 
@@ -77,4 +81,5 @@ def segy_to_mdio(  # noqa: PLR0913
         overwrite=overwrite,
         grid_overrides=typed_grid_overrides,
         segy_header_overrides=segy_header_overrides,
+        client=client,
     )

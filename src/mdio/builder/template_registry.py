@@ -161,14 +161,22 @@ class TemplateRegistry:
         # Land/OBC shot-receiver data
         self.register(Seismic3DShotReceiverLineGathersTemplate())
 
-    def get(self, template_name: str) -> AbstractDatasetTemplate:
+    def get(self, template_name: str, *, sharded: bool = False) -> AbstractDatasetTemplate:
         """Get an instance of a template from the registry by its name.
 
         Each call returns a fresh, independent copy of the template that can be modified without affecting
         the original template or other copies.
 
+        .. note::
+            The ``sharded`` parameter and template default sharded chunk/shard shape attributes are
+            temporary and expected to be removed as the new sharded pipelines stabilize.
+
         Args:
             template_name: The name of the template to retrieve.
+            sharded: If ``True``, apply the template's suggested inner chunk and shard shapes via
+                :meth:`~mdio.builder.templates.base.AbstractDatasetTemplate.use_sharded_layout`
+                (raises ``ValueError`` if the template defines no sharded defaults).
+                Defaults to ``False`` (legacy unsharded chunk layout).
 
         Returns:
             An instance of the template if found.
@@ -180,7 +188,10 @@ class TemplateRegistry:
             if template_name not in self._templates:
                 msg = f"Template '{template_name}' is not registered."
                 raise KeyError(msg)
-            return copy.deepcopy(self._templates[template_name])
+            template = copy.deepcopy(self._templates[template_name])
+        if sharded:
+            template.use_sharded_layout()
+        return template
 
     def unregister(self, template_name: str) -> None:
         """Unregister a template from the registry.
@@ -271,19 +282,25 @@ def register_template(template: AbstractDatasetTemplate) -> str:
     return get_template_registry().register(template)
 
 
-def get_template(name: str) -> AbstractDatasetTemplate:
+def get_template(name: str, *, sharded: bool = False) -> AbstractDatasetTemplate:
     """Get an instance of a template from the global registry.
 
     Each call returns a fresh, independent instance of the template that can be modified without affecting
     the original template or other copies.
 
+    .. note::
+        The ``sharded`` parameter and template default sharded chunk/shard shape attributes are
+        temporary and expected to be removed as the new sharded pipelines stabilize.
+
     Args:
         name: The name of the template to retrieve.
+        sharded: If ``True``, apply the template's suggested inner chunk and shard shapes.
+            Defaults to ``False`` (legacy unsharded chunk layout).
 
     Returns:
         An instance of the template if found.
     """
-    return get_template_registry().get(name)
+    return get_template_registry().get(name, sharded=sharded)
 
 
 def is_template_registered(name: str) -> bool:

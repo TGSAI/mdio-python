@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
+import os
+import secrets
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import copyfileobj
 from typing import TYPE_CHECKING
+from typing import cast
 
 import numpy as np
 from segy.factory import SegyFactory
@@ -15,19 +20,81 @@ from segy.standards.fields import binary
 from tqdm.auto import tqdm
 
 from mdio.api.io import open_mdio
+from mdio.constants import SEGY_INGEST_INCOMPLETE
 from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy.compat import encode_segy_revision
 from mdio.segy.text_header import sanitize_text_header
 from mdio.segy.text_header import validate_text_header
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from collections.abc import Mapping
+    from typing import Any
+
     import xarray as xr
     from numpy.typing import NDArray
     from segy.schema import SegySpec
     from upath import UPath
+    from xarray.core.types import T_Chunks
+    from zarr import Group as zarr_Group
 
+    from mdio.api.io import MDIOStore
 
 logger = logging.getLogger(__name__)
+
+
+_LOCAL_PROTOCOLS = ("", "file", "local")
+
+
+def validate_local_output_path(output_path: UPath) -> Path:
+    """Resolve a local ``UPath`` to a :class:`Path` and fail fast on invalid targets.
+
+    Args:
+        output_path: Universal path pointing to a SEG-Y output target.
+
+    Returns:
+        Absolute local :class:`Path`.
+
+    Raises:
+        ValueError: If ``output_path`` uses a non-local protocol.
+        IsADirectoryError: If a local ``output_path`` points to an existing directory.
+        FileNotFoundError: If a local ``output_path`` has a non-existent parent directory.
+    """
+    if output_path.protocol not in _LOCAL_PROTOCOLS:
+        msg = f"SEG-Y output must be a local path, got protocol {output_path.protocol!r}."
+        raise ValueError(msg)
+    # Workers may have different working directories. Keep the final path component unresolved for replacement.
+    output_file = Path(output_path.path).absolute()
+    if output_file.is_dir():
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(output_file))
+    if not output_file.parent.exists():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(output_file.parent))
+    return output_file
+
+
+@contextlib.contextmanager
+def staged_local_segy_path(output_file: Path) -> Iterator[Path]:
+    """Yield a sibling staging path and atomically replace ``output_file`` on success.
+
+    Preserves existing destination permissions when overwriting an existing file; new files use
+    the process umask.
+    """
+    existing_mode: int | None = None
+    with contextlib.suppress(FileNotFoundError):
+        existing_mode = output_file.stat().st_mode & 0o777
+    tmp_output = output_file.parent / f".{output_file.name}.{secrets.token_hex(8)}.tmp"
+    # Reserve the path exclusively before taking responsibility for cleanup.
+    mode = 0o666 if existing_mode is None else 0o600
+    fd = os.open(tmp_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.close(fd)
+        yield tmp_output
+        if existing_mode is not None:
+            tmp_output.chmod(existing_mode)
+        tmp_output.replace(output_file)
+    except BaseException:
+        tmp_output.unlink(missing_ok=True)
+        raise
 
 
 def _ensure_exportable_text_header(text_header: str) -> str:
@@ -76,11 +143,48 @@ def make_segy_factory(spec: SegySpec, binary_header: dict[str, int]) -> SegyFact
     )
 
 
+def prepare_segy_file_headers(
+    store: xr.Dataset | zarr_Group,
+    segy_spec: SegySpec,
+) -> tuple[SegyFactory, bytes]:
+    """Validate and serialize MDIO SEG-Y textual and binary file headers for export.
+
+    Args:
+        store: Opened MDIO dataset or Zarr group containing ``segy_file_header``.
+        segy_spec: Target SEG-Y specification for export.
+
+    Returns:
+        The configured trace factory and the complete SEG-Y file header.
+
+    Raises:
+        RuntimeError: If the SEG-Y ingestion did not finish.
+        MDIOMissingVariableError: If ``segy_file_header`` is missing from ``store``.
+    """
+    if SEGY_INGEST_INCOMPLETE in store.attrs:
+        msg = "SEG-Y ingestion is incomplete. Wait for ingestion to finish or re-ingest the source before exporting."
+        raise RuntimeError(msg)
+    if "segy_file_header" not in store:
+        msg = (
+            "MDIO does not contain SEG-Y file headers to write to output. "
+            "Call mdio.update_segy_file_headers(...) to add textHeader and binaryHeader."
+        )
+        raise MDIOMissingVariableError(msg)
+
+    file_header = store["segy_file_header"]
+    text_header = _ensure_exportable_text_header(cast("str", file_header.attrs["textHeader"]))
+    binary_header = _prepare_export_revision(
+        segy_spec,
+        dict(cast("Mapping[str, int]", file_header.attrs["binaryHeader"])),
+    )
+    factory = make_segy_factory(spec=segy_spec, binary_header=binary_header)
+    return factory, factory.create_textual_header(text_header) + factory.create_binary_header(binary_header)
+
+
 def mdio_spec_to_segy(
     segy_spec: SegySpec,
-    input_path: UPath,
+    input_path: MDIOStore,
     output_path: UPath,
-    new_chunks: tuple[int, ...] | None = None,
+    new_chunks: T_Chunks = None,
 ) -> tuple[xr.Dataset, SegyFactory]:
     """Create SEG-Y file without any traces given MDIO specification.
 
@@ -101,7 +205,7 @@ def mdio_spec_to_segy(
     Returns:
         Opened Xarray Dataset for MDIO file and SegyFactory
 
-    Raises:
+    Raises:  # noqa: DOC502
         MDIOMissingVariableError: If MDIO file does not contain SEG-Y headers.
     """
     # NOTE: the warning analysis and the reason for its suppression are here:
@@ -111,26 +215,8 @@ def mdio_spec_to_segy(
         warnings.filterwarnings("ignore", message=warn, category=UserWarning)
         dataset = open_mdio(input_path, chunks=new_chunks)
 
-    if "segy_file_header" not in dataset:
-        msg = (
-            "MDIO does not contain SEG-Y file headers to write to output. "
-            "Call mdio.update_segy_file_headers(...) to add textHeader and binaryHeader."
-        )
-        raise MDIOMissingVariableError(msg)
-
-    file_header = dataset["segy_file_header"]
-    text_header = file_header.attrs["textHeader"]
-    binary_header = _prepare_export_revision(segy_spec, file_header.attrs["binaryHeader"])
-
-    factory = make_segy_factory(spec=segy_spec, binary_header=binary_header)
-
-    text_header = _ensure_exportable_text_header(text_header)
-    text_header_bytes = factory.create_textual_header(text_header)
-    binary_header_bytes = factory.create_binary_header(binary_header)
-
-    with output_path.open(mode="wb") as fp:
-        fp.write(text_header_bytes)
-        fp.write(binary_header_bytes)
+    factory, file_header = prepare_segy_file_headers(dataset, segy_spec)
+    output_path.write_bytes(file_header)
 
     return dataset, factory
 
@@ -144,14 +230,14 @@ class SegyPartRecord:
 
 
 def serialize_to_segy_stack(  # noqa: PLR0913
-    samples: NDArray,
-    headers: NDArray,
-    live_mask: NDArray,
+    samples: NDArray[Any],
+    headers: NDArray[Any],
+    live_mask: NDArray[np.bool_],
     record_ndim: int,
     file_root: str,
     segy_factory: SegyFactory,
-    block_info: dict | None = None,
-) -> NDArray:
+    block_info: dict[int, dict[str, Any]] | None = None,
+) -> NDArray[Any]:
     """Pre-process seismic data for SEG-Y and write partial 2D blocks.
 
     This function will take numpy arrays for trace samples, headers, and live mask.
@@ -261,12 +347,10 @@ def concat_files(paths: list[Path], progress: bool = False) -> Path:
         Path to the returned file (first one from input).
     """
     first_file = paths.pop(0)
-
-    if progress is True:
-        paths = tqdm(paths, desc="Merging lines")
+    parts = tqdm(paths, desc="Merging lines") if progress else paths
 
     with first_file.open(mode="ab+") as first_fp:
-        for next_file in paths:
+        for next_file in parts:
             with next_file.open(mode="rb") as next_fp:
                 copyfileobj(next_fp, first_fp)
 

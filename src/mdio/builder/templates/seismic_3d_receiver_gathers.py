@@ -25,6 +25,8 @@ class Seismic3DReceiverGathersTemplate(AbstractDatasetTemplate):
         )
         self._logical_coord_names = ()
         self._var_chunk_shape = (1, 1, 512, 4096)
+        self._default_sharded_chunk_shape = (1, 1, 256, 512)
+        self._default_sharded_shard_shape = (1, 8, 512, 1024)
 
     @property
     def _name(self) -> str:

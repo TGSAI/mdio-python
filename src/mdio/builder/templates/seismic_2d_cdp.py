@@ -26,6 +26,8 @@ class Seismic2DCdpGathersTemplate(AbstractDatasetTemplate):
         self._dim_names = ("cdp", self._gather_domain, self._data_domain)
         self._physical_coord_names = ("cdp_x", "cdp_y")
         self._var_chunk_shape = (16, 64, 1024)
+        self._default_sharded_chunk_shape = (16, 32, 512)
+        self._default_sharded_shard_shape = (256, 32, 1024)
 
     @property
     def _name(self) -> str:

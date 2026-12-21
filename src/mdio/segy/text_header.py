@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 
-EXPECTED_ROWS = 40
-EXPECTED_COLS = 80
-ASCII_MAX_ORD = 127
+from segy.schema import TextHeaderSpec
+
+_TEXT_HEADER = TextHeaderSpec()
+EXPECTED_ROWS = _TEXT_HEADER.rows
+EXPECTED_COLS = _TEXT_HEADER.cols
 
 _REPORT_LIMIT = 5
 _NEWLINE_RUN = re.compile(r"\n{2,}")
@@ -14,7 +16,7 @@ _NEWLINE_RUN = re.compile(r"\n{2,}")
 
 def _is_safe_char(char: str) -> bool:
     """Return True if char is 7-bit ASCII and printable."""
-    return ord(char) <= ASCII_MAX_ORD and char.isprintable()
+    return char.isascii() and char.isprintable()
 
 
 def _summarize(mapping: dict[int, list[int]], limit: int = _REPORT_LIMIT) -> str:

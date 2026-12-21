@@ -10,7 +10,6 @@ from mdio.segy.scalar import SCALE_COORDINATE_KEYS
 from mdio.segy.scalar import _apply_coordinate_scalar
 
 if TYPE_CHECKING:
-    from segy.arrays import HeaderArray as SegyHeaderArray
     from xarray import Dataset as xr_Dataset
 
     from mdio.core.grid import Grid
@@ -29,7 +28,7 @@ def populate_dim_coordinates(
 def populate_non_dim_coordinates(
     dataset: xr_Dataset,
     grid: Grid,
-    coordinates: dict[str, SegyHeaderArray],
+    coordinates: dict[str, np.ndarray],
     drop_vars_delayed: list[str],
     spatial_coordinate_scalar: int,
 ) -> tuple[xr_Dataset, list[str]]:
@@ -40,6 +39,9 @@ def populate_non_dim_coordinates(
     """
     non_data_domain_dims = grid.dim_names[:-1]
 
+    if not coordinates:
+        return dataset, drop_vars_delayed
+    trace_map = grid.trace_map
     coord_names = list(coordinates.keys())
     for coord_name in coord_names:
         coord_values = coordinates.pop(coord_name)
@@ -55,9 +57,9 @@ def populate_non_dim_coordinates(
         coord_axes = tuple(non_data_domain_dims.index(coord_dim) for coord_dim in da_coord.dims)
         coord_slices = tuple(slice(None) if idx in coord_axes else 0 for idx in range(len(non_data_domain_dims)))
 
-        coord_trace_indices = np.asarray(grid.map[coord_slices])
+        coord_trace_indices = np.asarray(trace_map[coord_slices])
 
-        not_null = coord_trace_indices != grid.map.fill_value
+        not_null = coord_trace_indices != trace_map.fill_value
 
         if not_null.any():
             valid_indices = coord_trace_indices[not_null]

@@ -26,6 +26,8 @@ class Seismic3DCdpGathersTemplate(AbstractDatasetTemplate):
         self._dim_names = ("inline", "crossline", self._gather_domain, self._data_domain)
         self._physical_coord_names = ("cdp_x", "cdp_y")
         self._var_chunk_shape = (8, 8, 32, 512)
+        self._default_sharded_chunk_shape = (4, 4, 32, 512)
+        self._default_sharded_shard_shape = (16, 16, 32, 1024)
 
     @property
     def _name(self) -> str:

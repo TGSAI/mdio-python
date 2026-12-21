@@ -69,6 +69,92 @@ $ export MDIO__GRID__SPARSITY_RATIO_LIMIT=15.0
 
 ## SEG-Y Processing
 
+### Local and distributed SEG-Y export
+
+`mdio_to_segy` accepts local or remote MDIO input, but the SEG-Y destination must
+be a local path. Remote destinations raise `ValueError` before the input is opened.
+The driver stages output beside the destination and checks its size against the
+SEG-Y headers and selected live traces before atomically replacing the destination.
+A failed export leaves an existing file intact.
+
+`segy_to_mdio` marks a new store as incomplete until all samples, trace headers,
+and statistics have been written. Both exporters reject an incomplete store.
+If ingestion fails, re-ingest the source before exporting.
+
+The optional `selection_mask` must be a boolean array matching the spatial grid.
+
+`client=None` uses local threads even if a default Dask client is active. Passing
+a `distributed.Client` runs both mask and trace computations on that client.
+
+When passing a Dask `distributed.Client`, use a shared filesystem mounted at the
+same absolute path on the driver and every worker. They need read and write access
+to the output directory for the staged file and temporary trace blocks. Identically
+named directories on separate local disks do not work.
+
+### Experimental sharded I/O
+
+Install `multidimio[sharding]` (also `cloud` for fsspec cloud access). To use a
+built-in template's suggested inner chunk and shard shapes, pass `sharded=True`
+to `get_template()` (or call `template.use_sharded_layout()` on a direct template
+instance), or set `full_chunk_shape` and `full_shard_shape` manually before
+ingestion. For example, on a 3D post-stack volume, `sharded=True` selects
+`(64, 64, 64)` chunks and `(256, 256, 256)` shards (64 chunks per shard).
+Sharding requires Zarr v3.
+
+```python
+from mdio import mdio_to_segy, segy_to_mdio
+from mdio.builder.template_registry import get_template
+
+# Legacy chunked layout with fsspec (default)
+legacy_template = get_template("PostStack3DTime")
+segy_to_mdio(spec, legacy_template, segy_path, mdio_path)
+mdio_to_segy(spec, mdio_path, out_segy)
+
+# Suggested sharded + chunked layout with obstore
+sharded_template = get_template("PostStack3DTime", sharded=True)
+segy_to_mdio(spec, sharded_template, segy_path, mdio_path, client="obstore")
+mdio_to_segy(spec, mdio_path, out_segy, client="obstore")
+```
+
+```{note}
+The `sharded` parameter on `get_template()` / `TemplateRegistry.get()`, the
+`use_sharded_layout()` helper, and the template `_default_sharded_chunk_shape` /
+`_default_sharded_shard_shape` attributes are temporary transition helpers and
+are expected to be removed as the new sharded pipelines stabilize.
+```
+
+If your template subclass overrides the `full_chunk_shape` getter, move the
+ingestion layout to `configured_chunk_shape`. Return a size-independent tuple
+with `-1` for full axes. Assigning `template.full_chunk_shape` still works as
+before. The deprecated `build_dataset()` method uses the legacy getter and
+does not apply `full_shard_shape`.
+
+Pass `client="obstore"` to **both** `segy_to_mdio` and `mdio_to_segy` to use the
+streaming paths. Sharding alone does not select them. For cloud benchmarks, also
+set `MDIO__IMPORT__CLOUD_NATIVE=true` for batched header scans and
+`MDIO__IMPORT__SAVE_SEGY_FILE_HEADER=1` to preserve the file headers for export.
+Guard multiprocessing import and export calls in scripts with `if __name__ == "__main__":`.
+Single-worker runs, interactive sessions, and daemon workers run sequentially in-process.
+Forking after `obstore` is loaded is unsupported — always use `spawn` when creating your own
+worker processes.
+
+Use the selected backend's own `UPath` options. For example, for anonymous S3
+reads, use `UPath("s3://bucket/input.sgy", anon=True)` with the default fsspec
+backend or `UPath("s3://bucket/input.sgy", skip_signature=True)` with
+`client="obstore"`. MDIO does not translate options or merge `FSSPEC_*` defaults
+into obstore. `SEGY_STORAGE_OPTIONS` applies only to the SEG-Y input and must
+also match the selected backend.
+
+With `client="obstore"`, cloud MDIO metadata and shards use the same native
+store. An ineligible layout falls back to standard Zarr writes or Dask export
+without switching storage backends. Invalid backend options surface as errors.
+
+Direct export requires POSIX `pwrite`. Windows and strict Zarr
+missing-chunk reads (`array.read_missing_chunks=False`) use the standard exporter.
+MDIO streams selected shard masks and offsets to a bounded worker queue. The
+64 MiB mask planning window is a target, not a hard memory limit: if a whole
+shard-aligned strip is larger, MDIO logs its size before reading it.
+
 ### `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER`
 
 **Accepted values:** `0`, `1`, `2`, `true`, `false`, `yes`, `no`, `on`, `off`

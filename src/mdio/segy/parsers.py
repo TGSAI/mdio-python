@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor
-from itertools import repeat
+from functools import partial
 from math import ceil
 from typing import TYPE_CHECKING
 
 import numpy as np
-from tqdm.auto import tqdm
+from segy.arrays import HeaderArray
 
 from mdio.core.config import MDIOSettings
-from mdio.segy._workers import header_scan_worker
+from mdio.segy._pool import PoolJob
+from mdio.segy._pool import PoolPlan
+from mdio.segy._pool import iter_tasks
+from mdio.segy._workers import open_scan_file
+from mdio.segy._workers import scan_header_block
 
 if TYPE_CHECKING:
-    from segy.arrays import HeaderArray
-
     from mdio.segy.file import SegyFileArguments
 
 
@@ -27,7 +27,7 @@ def parse_headers(
     block_size: int = 10000,
     progress_bar: bool = True,
 ) -> HeaderArray:
-    """Read and parse given `byte_locations` from SEG-Y file.
+    """Read packed SEG-Y trace headers in file order.
 
     Args:
         segy_file_kwargs: SEG-Y file arguments.
@@ -37,40 +37,40 @@ def parse_headers(
         progress_bar: Enable or disable progress bar. Default is True.
 
     Returns:
-        HeaderArray. Keys are the index names, values are numpy arrays of parsed headers for the
-        current block. Array is of type byte_type except IBM32 which is mapped to FLOAT32.
+        One structured header per trace, with IBM32 fields decoded to FLOAT32.
+
+    Raises:
+        OSError: If the scan returns a different number of headers than requested.
     """
+    if num_traces == 0:
+        return scan_header_block(open_scan_file(segy_file_kwargs), (0, 0), subset)
+
     settings = MDIOSettings()
 
-    trace_count = num_traces
-    n_blocks = int(ceil(trace_count / block_size))
+    n_blocks = ceil(num_traces / block_size)
+    trace_ranges = ((start, min(start + block_size, num_traces)) for start in range(0, num_traces, block_size))
+    job = PoolJob(segy_file_kwargs, open_scan_file, partial(scan_header_block, subset=subset))
+    plan = PoolPlan(
+        num_workers=min(n_blocks, settings.import_cpus),
+        total=n_blocks,
+        unit="block",
+        desc="Scanning SEG-Y for geometry attributes",
+        ordered=True,
+        progress_bar=progress_bar,
+    )
+    headers = None
+    offset = 0
+    for block in iter_tasks(job, trace_ranges, plan):
+        if headers is None:
+            headers = np.empty(num_traces, dtype=block.dtype)
+        stop = offset + len(block)
+        if stop > num_traces:
+            msg = f"SEG-Y scan returned more than {num_traces} headers."
+            raise OSError(msg)
+        headers[offset:stop] = block
+        offset = stop
 
-    trace_ranges = []
-    for idx in range(n_blocks):
-        start, stop = idx * block_size, (idx + 1) * block_size
-        stop = min(stop, trace_count)
-
-        trace_ranges.append((start, stop))
-
-    num_workers = min(n_blocks, settings.import_cpus)
-
-    tqdm_kw = {"unit": "block", "dynamic_ncols": True}
-    # For Unix async writes with s3fs/fsspec & multiprocessing, use 'spawn' instead of default
-    # 'fork' to avoid deadlocks on cloud stores. Slower but necessary. Default on Windows.
-    context = mp.get_context("spawn")
-    with ProcessPoolExecutor(num_workers, mp_context=context) as executor:
-        lazy_work = executor.map(header_scan_worker, repeat(segy_file_kwargs), trace_ranges, repeat(subset))
-
-        if progress_bar is True:
-            lazy_work = tqdm(
-                iterable=lazy_work,
-                total=n_blocks,
-                desc="Scanning SEG-Y for geometry attributes",
-                **tqdm_kw,
-            )
-
-        # This executes the lazy work.
-        headers: list[HeaderArray] = list(lazy_work)
-
-    # Merge blocks before return
-    return np.concatenate(headers)
+    if headers is None or offset != num_traces:
+        msg = f"SEG-Y scan expected {num_traces} headers, got {offset}."
+        raise OSError(msg)
+    return HeaderArray(headers)

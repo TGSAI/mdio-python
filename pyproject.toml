@@ -27,7 +27,7 @@ dependencies = [
     "pydantic>=2.13.4",
     "pydantic-settings>=2.14.2",
     "rich>=15.0.0",
-    "segy>=0.6.2",
+    "segy>=0.7.0",
     "tqdm>=4.68.3",
     "universal-pathlib>=0.3.10",
     "xarray>=2026.4.0",
@@ -38,6 +38,7 @@ dependencies = [
 cloud = ["s3fs>=2026.9.0", "gcsfs>=2026.8.1", "adlfs>=2026.8.0"]
 distributed = ["distributed>=2026.7.0", "bokeh>=3.9.1"]
 lossy = ["zfpy==1.0.1"]
+sharding = ["obstore>=0.12.1,<0.13"]
 
 [project.urls]
 homepage = "https://mdio.dev/"

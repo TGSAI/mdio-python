@@ -9,20 +9,21 @@ from __future__ import annotations
 
 import logging
 from importlib import metadata
+from typing import TYPE_CHECKING
 
 from packaging import version
 from segy.alias.segyio import SEGYIO_BIN_FIELD_MAP
 from segy.alias.segyio import SEGYIO_TRACE_FIELD_MAP
 from segy.schema import HeaderField
-from segy.schema import HeaderSpec
 from segy.schema import ScalarType
-from segy.schema import SegySpec
-from segy.schema import TextHeaderSpec
-from segy.schema import TraceDataSpec
-from segy.schema import TraceSpec
+from segy.standards import SegyStandard
+from segy.standards import get_segy_standard
 from segy.standards.fields import binary
 
 from mdio.exceptions import InvalidMDIOError
+
+if TYPE_CHECKING:
+    from segy.schema import SegySpec
 
 MDIO_VERSION = metadata.version("multidimio")
 
@@ -35,8 +36,7 @@ def get_binary_fields() -> list[HeaderField]:
     revision_field = binary.Rev1.SEGY_REVISION.model
     mdio_v0_bin_fields = []
 
-    # Replace min/max (rev2-ish) with rev1 like parsing. Ignore minor one, and add the
-    # revision as 4-byte.
+    # Replace the split major/minor fields with the combined Rev 1 revision field.
     for alias, field in SEGYIO_BIN_FIELD_MAP.items():
         if alias == "SEGYRevision":
             mdio_v0_bin_fields.append(revision_field)
@@ -67,7 +67,8 @@ def get_trace_fields(version_str: str) -> list[HeaderField]:
     trace_fields = [field.model for field in SEGYIO_TRACE_FIELD_MAP.values()]
     version_obj = version.parse(version_str)
     if version_obj > version.parse("0.7.4"):
-        trace_fields.append(HeaderField(name="unassigned", byte=233, format="int64"))
+        first_unused_byte = max(field.range[1] for field in trace_fields)
+        trace_fields.append(HeaderField(name="unassigned", byte=first_unused_byte, format=ScalarType.INT64))
     return trace_fields
 
 
@@ -75,21 +76,16 @@ def mdio_segy_spec(version_str: str | None = None) -> SegySpec:
     """Get a SEG-Y encoding spec for MDIO based on version."""
     version_str = MDIO_VERSION if version_str is None else version_str
 
-    binary_fields = get_binary_fields()
-    trace_fields = get_trace_fields(version_str)
-
-    return SegySpec(
-        segy_standard=None,
-        text_header=TextHeaderSpec(),
-        binary_header=HeaderSpec(fields=binary_fields, item_size=400, offset=3200),
-        trace=TraceSpec(
-            header=HeaderSpec(fields=trace_fields, item_size=240),
-            data=TraceDataSpec(format=ScalarType.IBM32),  # placeholder
-        ),
-    )
+    # Legacy MDIO uses the base SEG-Y layout without extended textual headers.
+    spec = get_segy_standard(SegyStandard.REV0)
+    spec.segy_standard = SegyStandard.CUSTOM
+    spec.endianness = None
+    spec.binary_header.fields = get_binary_fields()
+    spec.trace.header.fields = get_trace_fields(version_str)
+    return spec
 
 
-def encode_segy_revision(binary_header: dict) -> dict:
+def encode_segy_revision(binary_header: dict[str, int]) -> dict[str, int]:
     """Encode revision code to binary header.
 
     Packs ``segy_revision_major`` / ``segy_revision_minor`` into the single 16-bit

@@ -1,0 +1,393 @@
+"""Unit tests for sharded SEG-Y export planning, validation, and fallback gates."""
+
+from __future__ import annotations
+
+import logging
+import os
+import stat
+from importlib.util import find_spec
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import zarr
+from segy.schema import HeaderField
+from segy.schema import ScalarType
+from segy.standards import SegyStandard
+from segy.standards import get_segy_standard
+from upath import UPath
+
+from mdio import mdio_to_segy
+from mdio import segy_to_mdio
+from mdio.builder.template_registry import TemplateRegistry
+from mdio.converters import mdio as mdio_converter
+from mdio.converters.type_converter import to_numpy_dtype
+from mdio.exceptions import MDIOMissingVariableError
+from mdio.segy import _shard_exporter
+from mdio.segy import _shard_layout
+from mdio.segy._export_plan import _ShardTaskPlanner
+from mdio.segy._shard_exporter import _export_worker_bytes
+from mdio.segy._shard_exporter import _plan_export
+from mdio.segy._shard_exporter import try_export_sharded_to_segy
+from mdio.segy._shard_layout import ShardCodecSpec
+from mdio.segy.creation import staged_local_segy_path
+from mdio.segy.utilities import build_mdio_header_type
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from typing import Literal
+
+    from segy.schema import SegySpec
+
+_REQUIRES_OBSTORE = pytest.mark.skipif(find_spec("obstore") is None, reason="requires optional 'obstore' dependency")
+_REQUIRES_PWRITE = pytest.mark.skipif(
+    not hasattr(os, "pwrite"),
+    reason="direct sharded SEG-Y export requires POSIX os.pwrite",
+)
+
+
+def _make_3d_spec() -> SegySpec:
+    spec = get_segy_standard(1).customize(
+        trace_header_fields=[
+            HeaderField(name="inline", byte=189, format=ScalarType.INT32),
+            HeaderField(name="crossline", byte=193, format=ScalarType.INT32),
+            HeaderField(name="coordinate_scalar", byte=71, format=ScalarType.INT16),
+            HeaderField(name="cdp_x", byte=181, format=ScalarType.INT32),
+            HeaderField(name="cdp_y", byte=185, format=ScalarType.INT32),
+        ]
+    )
+    spec.segy_standard = SegyStandard.REV1
+    spec.trace.data.format = ScalarType.FLOAT32
+    return spec
+
+
+def _make_minimal_sharded_mdio(mdio_dir: Path, segy_spec: SegySpec) -> Path:
+    """Create a lightweight Zarr v3 sharded MDIO group for unit-testing exporter gates."""
+    grp = zarr.open_group(mdio_dir, mode="w", zarr_format=3)
+    grp.attrs["attributes"] = {"defaultVariableName": "amplitude"}
+    grp.create_array("amplitude", shape=(4, 4, 8), chunks=(2, 2, 4), shards=(4, 4, 8), dtype=np.float32)
+    grp.create_array("headers", shape=(4, 4), chunks=(2, 2), dtype=to_numpy_dtype(build_mdio_header_type(segy_spec)))
+    grp.create_array("trace_mask", data=np.ones((4, 4), dtype=bool), chunks=(2, 2))
+    file_hdr = grp.create_array("segy_file_header", shape=(), dtype=np.uint8)
+    file_hdr.attrs["textHeader"] = "\n".join([" " * 80] * 40)
+    file_hdr.attrs["binaryHeader"] = {
+        "sample_interval": 2000,
+        "samples_per_trace": 8,
+        "segy_revision_major": 1,
+        "segy_revision_minor": 0,
+    }
+    return mdio_dir
+
+
+class TestExportPlanning:
+    """Unit tests for N-D offset planning and RAM-bounded worker sizing."""
+
+    def test_plan_live_mask_and_tasks_offsets(self) -> None:
+        """The planner computes exact C-order shard row offsets and totals."""
+        mask = np.array([[1, 0, 1, 1, 0, 1], [0, 0, 0, 0, 0, 0], [1, 1, 0, 0, 1, 0]], dtype=bool)
+        planner = _ShardTaskPlanner(mask, None, (2, 4))
+        tasks = list(planner)
+        assert sum(task.live_traces for task in tasks) == 7
+        by_coord = {t.shard_spatial: t for t in tasks}
+        assert set(by_coord) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+        assert by_coord[(0, 0)].shard_row_start.tolist() == [0, 4]
+        assert by_coord[(0, 1)].shard_row_start.tolist() == [3, 4]
+        assert by_coord[(1, 0)].shard_row_start.tolist() == [4]
+        assert by_coord[(1, 1)].shard_row_start.tolist() == [6]
+        for task in tasks:
+            assert np.array_equal(task.unpack_mask(), mask[task.spatial_slices])
+
+        empty = _ShardTaskPlanner(mask, np.zeros_like(mask), (2, 4))
+        assert list(empty) == []
+        with pytest.raises(ValueError, match="Selection mask and trace mask shapes do not match"):
+            list(_ShardTaskPlanner(mask, np.ones((2, 2), dtype=bool), (2, 4)))
+
+    @pytest.mark.parametrize(
+        ("shape", "shard_shape", "window_bytes"),
+        [
+            ((19,), (4,), 8),  # 1D spatial (2D PostStack)
+            ((9, 11), (3, 4), 33),  # 2D spatial (3D PostStack)
+            ((4, 5, 7), (2, 2, 3), 70),  # 3D spatial (4D Gather)
+            ((3, 4, 3, 5), (1, 2, 2, 3), 60),  # 4D spatial (5D COCA / Shot-Receiver-Line)
+            ((2, 3, 2, 2, 6), (1, 1, 1, 1, 4), 24),  # 5D spatial (6D OBN)
+            ((2, 2, 5, 3, 6), (1, 1, 2, 2, 4), 72),  # 5D spatial (6D Streamer Field)
+        ],
+    )
+    def test_nd_windowed_task_planning_matches_reference_across_ranks(
+        self,
+        shape: tuple[int, ...],
+        shard_shape: tuple[int, ...],
+        window_bytes: int,
+    ) -> None:
+        """Unified N-D windowed offset planning matches exact C-order trace ranks from 1D to 5D."""
+        rng = np.random.default_rng(100 + len(shape) + window_bytes)
+        mask = rng.random(shape) > 0.45
+
+        rank_grid = (np.cumsum(mask.ravel(), dtype=np.int64) - 1).reshape(shape)
+
+        for wb in (64 * 1024**2, window_bytes):
+            planner = _ShardTaskPlanner(mask, None, shard_shape, window_bytes=wb)
+            visited = np.zeros(shape, dtype=bool)
+            for task in planner:
+                sub_mask = mask[task.spatial_slices]
+                assert np.any(sub_mask)
+                assert task.live_traces == np.count_nonzero(sub_mask)
+                assert not np.any(visited[task.spatial_slices])
+                visited[task.spatial_slices] = True
+                assert task.shard_row_start.shape == sub_mask.shape[:-1]
+                assert np.array_equal(task.unpack_mask(), sub_mask)
+
+                for outer_idx in np.ndindex(sub_mask.shape[:-1]):
+                    base = int(task.shard_row_start[outer_idx])
+                    for offset_in_row, last_local in enumerate(np.flatnonzero(sub_mask[outer_idx])):
+                        global_coord = tuple(
+                            s.start + idx
+                            for s, idx in zip(task.spatial_slices, (*outer_idx, int(last_local)), strict=True)
+                        )
+                        assert base + offset_in_row == int(rank_grid[global_coord])
+            assert np.all(visited[mask])
+
+    @_REQUIRES_OBSTORE
+    def test_plan_export_bounds_workers_under_ram_limit(self, tmp_path: Path) -> None:
+        """_plan_export caps worker count under tight host RAM while keeping Blosc threads >= 1."""
+        arr = zarr.create_array(
+            store=tmp_path / "plan.zarr",
+            shape=(512, 512, 2000),
+            chunks=(64, 64, 64),
+            shards=(256, 256, 256),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
+        assert codec_spec is not None
+
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        trace.data.format = ScalarType.INT16
+        header_bytes = trace.header.itemsize
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=header_bytes)
+        trace.header.item_size = 2 * header_bytes
+        wider = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=header_bytes)
+        assert wider - worker_bytes == np.prod(arr.chunks[:-1]) * header_bytes
+
+        fake_mem = SimpleNamespace(total=2 * 1024**3, available=2 * 1024**3)
+        planner = _ShardTaskPlanner(np.ones((8, 8), dtype=bool), None, (1, 1))
+        with patch.object(_shard_exporter, "virtual_memory", return_value=fake_mem):
+            plan, tasks = _plan_export(tasks=planner, export_cpus=32, worker_bytes=worker_bytes)
+        assert 1 <= plan.num_workers < 32
+        assert plan.blosc_threads is not None
+        assert plan.blosc_threads >= 1
+        assert plan.total is None
+        assert [task.shard_spatial for task in tasks] == list(np.ndindex(8, 8))
+
+    @_REQUIRES_OBSTORE
+    def test_export_worker_bytes_budgets_fine_chunk_shard_indices(self, tmp_path: Path) -> None:
+        """Fine-chunked shards with large indices are budgeted in per-worker RAM estimation."""
+        arr = zarr.create_array(
+            store=tmp_path / "fine_idx.zarr",
+            shape=(128, 128, 4096),
+            chunks=(1, 1, 1),
+            shards=(128, 128, 128),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
+        assert codec_spec is not None
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=trace.header.itemsize)
+        # 32 time shards x 32 MiB decoded indices = 1 GiB plus bounded in-flight index fetches.
+        assert worker_bytes >= 1024**3 + 256 * 1024**2
+
+
+class TestShardedExportValidationAndGates:
+    """Validation, fallback gates, error parity, and atomic cleanup unit contracts."""
+
+    def test_output_path_validation_aligned_across_backends(self, tmp_path: Path) -> None:
+        """Directory targets and missing parents fail fast identically for fsspec and obstore."""
+        spec = _make_3d_spec()
+        unused_mdio = tmp_path / "unused.mdio"
+        existing_dir = tmp_path / "existing_dir"
+        existing_dir.mkdir()
+        missing_parent_out = tmp_path / "no_such_dir" / "out.sgy"
+
+        clients: tuple[Literal["obstore"] | None, ...] = (None, "obstore")
+        for client in clients:
+            with pytest.raises(IsADirectoryError):
+                mdio_to_segy(spec, unused_mdio, existing_dir, client=client)
+            with pytest.raises(FileNotFoundError):
+                mdio_to_segy(spec, unused_mdio, missing_parent_out, client=client)
+
+        with patch.object(_shard_exporter, "zarr_open_group") as mock_open, pytest.raises(IsADirectoryError):
+            mdio_to_segy(spec, unused_mdio, existing_dir, client="obstore")
+        mock_open.assert_not_called()
+
+    def test_invalid_client_identifier_raises_value_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Unsupported client values raise ValueError consistently with or without distributed."""
+        spec = _make_3d_spec()
+        with pytest.raises(ValueError, match="Unsupported client"):
+            segy_to_mdio(
+                spec,
+                TemplateRegistry().get("PostStack3DTime"),
+                tmp_path / "unused.sgy",
+                tmp_path / "bad.mdio",
+                overwrite=True,
+                client="unknown",  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="Unsupported client"):
+            mdio_to_segy(spec, tmp_path / "unused.mdio", tmp_path / "bad.sgy", client="unknown")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Unsupported client"):
+            mdio_to_segy(spec, tmp_path / "unused.mdio", tmp_path / "bad.sgy", client=123)  # type: ignore[arg-type]
+        monkeypatch.setattr(mdio_converter, "distributed", None)
+        with pytest.raises(ValueError, match="Unsupported client"):
+            mdio_to_segy(spec, tmp_path / "unused.mdio", tmp_path / "bad.sgy", client=123)  # type: ignore[arg-type]
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file mode bits")
+    @pytest.mark.parametrize("mode", [0o600, 0o444, 0o1640])
+    def test_staged_local_segy_path_preserves_existing_permissions(self, tmp_path: Path, mode: int) -> None:
+        """Keep staging private and writable; restore only ordinary permissions on success."""
+        existing = tmp_path / "existing.sgy"
+        existing.write_bytes(b"old")
+        existing.chmod(mode)
+
+        with staged_local_segy_path(existing) as tmp_out:
+            assert stat.S_IMODE(tmp_out.stat().st_mode) == 0o600
+            tmp_out.write_bytes(b"new")
+        assert existing.read_bytes() == b"new"
+        assert stat.S_IMODE(existing.stat().st_mode) == mode & 0o777
+
+    def test_new_output_uses_default_permissions(self, tmp_path: Path) -> None:
+        """New files get the same permissions as a regular file in the same directory."""
+        reference = tmp_path / "reference"
+        reference.touch()
+        fresh = tmp_path / "fresh.sgy"
+        with staged_local_segy_path(fresh) as tmp_fresh:
+            tmp_fresh.write_bytes(b"created")
+        assert fresh.read_bytes() == b"created"
+        assert stat.S_IMODE(fresh.stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
+
+    def test_no_pwrite_gate_returns_none_and_warns(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Direct export returns None and logs a warning whenever os.pwrite is unavailable."""
+        spec = _make_3d_spec()
+        monkeypatch.delattr(os, "pwrite", raising=False)
+        assert try_export_sharded_to_segy(spec, UPath(tmp_path / "unused.mdio"), tmp_path / "no_pwrite.sgy") is None
+        assert "os.pwrite" in caplog.text
+
+    @pytest.mark.parametrize("client", [None, "obstore"])
+    def test_remote_output_rejected_before_io(self, client: Literal["obstore"] | None) -> None:
+        """Reject remote destinations without opening the source or staging any output."""
+        output = UPath("memory://bucket/out.sgy")
+        with (
+            patch.object(mdio_converter, "open_mdio") as mock_open,
+            patch.object(mdio_converter, "staged_local_segy_path") as mock_stage,
+            patch.object(mdio_converter, "try_export_sharded_to_segy") as mock_fast,
+            pytest.raises(ValueError, match="SEG-Y output must be a local path.*memory"),
+        ):
+            mdio_to_segy(_make_3d_spec(), "unused.mdio", output, client=client)
+        mock_open.assert_not_called()
+        mock_stage.assert_not_called()
+        mock_fast.assert_not_called()
+        assert not output.exists()
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_zarr_internals_and_cf_coding_fallback_gates(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Missing Zarr internals and CF mask/scale attributes cause direct export to fall back."""
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "gates.mdio", spec)
+
+        with (
+            patch.object(_shard_layout, "_ZARR_INTERNALS_AVAILABLE", False),
+            caplog.at_level(logging.WARNING, logger="mdio.segy"),
+        ):
+            assert try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "no_zarr_internals.sgy") is None
+        assert "internals unavailable" in caplog.text
+
+        grp = zarr.open_group(mdio_dir, mode="r+")
+        for attr_key, attr_val in (("scale_factor", 2.0), ("add_offset", 1.0), ("_FillValue", -999.0)):
+            grp["amplitude"].attrs[attr_key] = attr_val
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="mdio.segy._shard_exporter"):
+                assert try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / f"cf_{attr_key}.sgy") is None
+            assert "CF mask/scale coding" in caplog.text
+            del grp["amplitude"].attrs[attr_key]
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_error_conditions_match_dask_path(self, tmp_path: Path) -> None:
+        """Empty mask, shape mismatch, and missing segy_file_header raise expected errors."""
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "err.mdio", spec)
+
+        with pytest.raises(ValueError, match="Selection mask and trace mask shapes do not match"):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "m.sgy", np.ones((2, 2), dtype=bool))
+        with pytest.raises(ValueError, match="Live mask is empty"):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "e.sgy", np.zeros((4, 4), dtype=bool))
+
+        zarr.open_group(mdio_dir, mode="r+").get_array("trace_mask").resize((4, 3))
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "inconsistent.sgy")
+
+        del zarr.open_group(mdio_dir, mode="r+")["segy_file_header"]
+        with pytest.raises(MDIOMissingVariableError):
+            try_export_sharded_to_segy(spec, UPath(mdio_dir), tmp_path / "nohdr.sgy")
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_atomic_cleanup_on_worker_failure(self, tmp_path: Path) -> None:
+        """Mid-export worker errors leave neither output_path nor stray .tmp staging files."""
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "fail.mdio", spec)
+        failed_out = tmp_path / "failed_out.sgy"
+
+        with (
+            patch.object(_shard_exporter, "_run_export_tasks", side_effect=OSError("simulated I/O error")),
+            pytest.raises(OSError, match="simulated I/O error"),
+        ):
+            mdio_to_segy(spec, mdio_dir, failed_out, client="obstore")
+
+        assert not failed_out.exists()
+        assert list(tmp_path.glob(".failed_out.sgy.*.tmp")) == []
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_worker_trace_count_checked_against_plan(self, tmp_path: Path) -> None:
+        """Worker reports cannot determine their own expected output size."""
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "short.mdio", spec)
+        with (
+            patch.object(_shard_exporter, "_export_shard_with_state", return_value=15),
+            pytest.raises(RuntimeError, match="wrote 15 traces, expected 16"),
+        ):
+            mdio_to_segy(spec, mdio_dir, tmp_path / "short.sgy", client="obstore")
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_incomplete_writes_preserve_output(self, tmp_path: Path) -> None:
+        """Reject short output even when the source reports all traces live."""
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "bad_blocks.mdio", spec)
+        output = tmp_path / "existing.sgy"
+        output.write_bytes(b"original")
+        with (
+            patch.object(_shard_exporter, "_pwrite_all"),
+            pytest.raises(RuntimeError, match="byte count"),
+        ):
+            mdio_to_segy(spec, mdio_dir, output, client="obstore")
+        assert output.read_bytes() == b"original"
+        assert not list(tmp_path.glob(".existing.sgy.*.tmp"))

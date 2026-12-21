@@ -20,6 +20,8 @@ class Seismic3DStreamerShotGathersTemplate(AbstractDatasetTemplate):
         self._physical_coord_names = ("source_coord_x", "source_coord_y", "group_coord_x", "group_coord_y")
         self._logical_coord_names = ("gun",)
         self._var_chunk_shape = (8, 1, 128, 2048)
+        self._default_sharded_chunk_shape = (8, 1, 64, 512)
+        self._default_sharded_shard_shape = (64, 1, 128, 1024)
 
     @property
     def _name(self) -> str:

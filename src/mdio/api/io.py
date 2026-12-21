@@ -12,6 +12,7 @@ from upath import UPath
 from xarray import Dataset as xr_Dataset
 from xarray import open_zarr as xr_open_zarr
 from xarray.backends.writers import to_zarr as xr_to_zarr
+from zarr.storage import ObjectStore as ZarrObjectStore
 
 from mdio.constants import ZarrFormat
 from mdio.core.zarr_io import zarr_warnings_suppress_unstable_structs_v3
@@ -27,6 +28,9 @@ if TYPE_CHECKING:
     from xarray.core.types import ZarrWriteModes
 
 
+type MDIOStore = UPath | ZarrObjectStore[Any]
+
+
 def _normalize_path(path: UPath | Path | str) -> UPath:
     return UPath(path)
 
@@ -35,6 +39,14 @@ def _normalize_storage_options(path: UPath) -> dict[str, Any] | None:
     # UPath.storage_options returns a read-only mappingproxy which cannot be pickled. Copy it into a
     # plain dict so callers can safely pass it across process boundaries (e.g. spawned workers).
     return None if len(path.storage_options) == 0 else dict(path.storage_options)
+
+
+def _zarr_target(path: MDIOStore | Path | str) -> tuple[str | ZarrObjectStore[Any], dict[str, Any] | None]:
+    """Pass native stores through intact; only URL-based stores take fsspec options."""
+    if isinstance(path, ZarrObjectStore):
+        return path, None
+    normalized = _normalize_path(path)
+    return normalized.as_posix(), _normalize_storage_options(normalized)
 
 
 @contextmanager
@@ -61,15 +73,15 @@ def _open_for_metadata_update(path: UPath) -> Generator[zarr.Group, None, None]:
     try:
         yield group
     finally:
-        if group.metadata.zarr_format == ZarrFormat.V2:
+        if group.metadata.zarr_format == ZarrFormat.V2.value:
             zarr.consolidate_metadata(group.store)
 
 
-def open_mdio(input_path: UPath | Path | str, chunks: T_Chunks = None) -> xr_Dataset:
+def open_mdio(input_path: MDIOStore | Path | str, chunks: T_Chunks = None) -> xr_Dataset:
     """Open a Zarr dataset from the specified universal file path.
 
     Args:
-        input_path: Universal input path for the MDIO dataset.
+        input_path: Universal input path or a configured Zarr ObjectStore for the MDIO dataset.
         chunks: If provided, loads data into dask arrays with new chunking.
             - ``chunks="auto"`` will use dask ``auto`` chunking
             - ``chunks=None`` skips using dask, which is generally faster for small arrays.
@@ -82,32 +94,32 @@ def open_mdio(input_path: UPath | Path | str, chunks: T_Chunks = None) -> xr_Dat
     Returns:
         An Xarray dataset opened from the input path.
     """
-    input_path = _normalize_path(input_path)
-    storage_options = _normalize_storage_options(input_path)
+    store, storage_options = _zarr_target(input_path)
     zarr_format = zarr.config.get("default_zarr_format")
 
-    return xr_open_zarr(
-        input_path.as_posix(),
+    dataset: xr_Dataset = xr_open_zarr(
+        store,
         chunks=chunks,
         storage_options=storage_options,
         mask_and_scale=zarr_format == ZarrFormat.V3,  # off for v2, on for v3
         consolidated=zarr_format == ZarrFormat.V2,  # on for v2, off for v3
     )
+    return dataset
 
 
 def to_mdio(  # noqa: PLR0913
     dataset: Dataset,
-    output_path: UPath | Path | str,
+    output_path: MDIOStore | Path | str,
     mode: ZarrWriteModes | None = None,
     *,
-    compute: bool = True,
+    compute: Literal[True, False] = True,
     region: Mapping[str, slice | Literal["auto"]] | Literal["auto"] | None = None,
 ) -> None:
     """Write dataset contents to an MDIO output_path.
 
     Args:
         dataset: The dataset to write.
-        output_path: The universal path of the output MDIO file.
+        output_path: Universal output path or a configured Zarr ObjectStore for the MDIO dataset.
         mode: Persistence mode: "w" means create (overwrite if exists)
             "w-" means create (fail if exists)
             "a" means override all existing variables including dimension coordinates (create if does not exist)
@@ -119,14 +131,13 @@ def to_mdio(  # noqa: PLR0913
         region: Optional mapping from dimension names to either a) ``"auto"``, or b) integer slices, indicating
             the region of existing MDIO array(s) in which to write this dataset's data.
     """
-    output_path = _normalize_path(output_path)
-    storage_options = _normalize_storage_options(output_path)
+    store, storage_options = _zarr_target(output_path)
     zarr_format = zarr.config.get("default_zarr_format")
 
     with zarr_warnings_suppress_unstable_structs_v3():
         xr_to_zarr(
             dataset,
-            store=output_path.as_posix(),  # xarray doesn't like URI when file:// is protocol
+            store=store,
             mode=mode,
             compute=compute,
             consolidated=zarr_format == ZarrFormat.V2,  # on for v2, off for v3

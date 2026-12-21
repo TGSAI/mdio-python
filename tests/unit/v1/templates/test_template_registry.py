@@ -196,6 +196,26 @@ class TestTemplateRegistrySingleton:
         assert retrieved1.name == template.name
         assert retrieved2.name == template.name
 
+    def test_get_with_sharded_flag_does_not_mutate_registry(self) -> None:
+        """Fetching with ``sharded=True`` configures only the returned copy."""
+        registry = TemplateRegistry()
+
+        sharded = registry.get("PostStack3DTime", sharded=True)
+        legacy = registry.get("PostStack3DTime")
+
+        assert sharded.full_chunk_shape == (64, 64, 64)
+        assert sharded.full_shard_shape == (256, 256, 256)
+        assert legacy.full_chunk_shape == (128, 128, 128)
+        assert legacy.full_shard_shape is None
+
+    def test_get_with_sharded_flag_raises_without_defaults(self) -> None:
+        """Fetching a custom template without sharded defaults raises ``ValueError``."""
+        registry = TemplateRegistry()
+        registry.register(MockDatasetTemplate("no_sharding_defaults"))
+
+        with pytest.raises(ValueError, match="does not define a default sharded layout"):
+            registry.get("no_sharding_defaults", sharded=True)
+
     def test_template_modifications_are_independent(self) -> None:
         """Test that modifications to one template don't affect others."""
         registry = TemplateRegistry()

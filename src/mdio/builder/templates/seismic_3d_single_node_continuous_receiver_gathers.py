@@ -38,6 +38,8 @@ class Seismic3DSingleNodeContinuousReceiverGathersTemplate(AbstractDatasetTempla
         self._physical_coord_names = ("group_coord_x", "group_coord_y")
         self._logical_coord_names = ()
         self._var_chunk_shape = (1, 140, 15001)
+        self._default_sharded_chunk_shape = (1, 35, 15001)
+        self._default_sharded_shard_shape = (1, 560, 15001)
         self.add_units({"epoch": EPOCH_UNIT})
 
     @property
