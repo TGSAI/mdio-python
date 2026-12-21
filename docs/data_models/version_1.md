@@ -54,6 +54,41 @@
 
 :::
 
+:::{dropdown} Header Variable
+:open:
+
+```{eval-rst}
+.. autopydantic_model:: mdio.builder.schemas.v1.variable.HeaderVariable
+    :inherited-members: BaseModel
+
+.. autopydantic_model:: mdio.builder.schemas.v1.variable.HeaderVariableMetadata
+    :inherited-members: BaseModel
+```
+
+Header variables are metadata-only: their content lives in their
+``attributes``, not in array data. When serialized to a creation JSON
+(``model_dump(by_alias=True)``), the optional fields of the headerVariables
+extension never emit ``null`` sentinels: an unset ``longName`` or
+``metadata`` is omitted entirely, and a dataset without header variables
+omits the root ``headerVariables`` key. This keeps the output directly
+consumable by consumers whose strict schemas have no null branches for
+these fields. Optional fields of the pre-existing ``variables`` entries
+keep their historical serialization (including ``null``).
+
+Shaped headers resolve their dimension labels against the optional root
+``dimensions`` catalog (``list[NamedDimension]``) merged with the
+dimensions variables embed. The builder emits the root catalog only for
+standalone declarations: labels a shaped header references that no
+variable embeds. Like ``headerVariables``, an unset root ``dimensions``
+is omitted from serialization rather than emitted as ``null``. The
+builder's registry rejects a re-declared label with a conflicting size
+and enforces positive-integer sizes (booleans included) with
+``ValueError``; the raw pydantic model is laxer, coercing ``"4"``,
+``8.0`` and ``true`` to an integer size while ``false`` fails the
+positive bound — serialized documents always carry normalized integers.
+
+:::
+
 :::{dropdown} Units
 
 ```{eval-rst}
