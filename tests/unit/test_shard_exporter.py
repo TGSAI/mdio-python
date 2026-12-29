@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+from functools import partial
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -18,6 +19,8 @@ from segy.schema import ScalarType
 from segy.standards import SegyStandard
 from segy.standards import get_segy_standard
 from upath import UPath
+from zarr.codecs import GzipCodec
+from zarr.codecs import ShardingCodec
 
 from mdio import mdio_to_segy
 from mdio import segy_to_mdio
@@ -31,6 +34,8 @@ from mdio.segy._export_plan import _ExportTaskPlanner
 from mdio.segy._shard_exporter import _export_worker_bytes
 from mdio.segy._shard_exporter import _plan_export
 from mdio.segy._shard_exporter import try_stream_to_segy
+from mdio.segy._shard_layout import ChunkCodecSpec
+from mdio.segy._shard_layout import ChunkLayout
 from mdio.segy._shard_layout import ShardCodecSpec
 from mdio.segy.creation import staged_local_segy_path
 from mdio.segy.utilities import build_mdio_header_type
@@ -326,6 +331,32 @@ class TestShardedExportValidationAndGates:
                 assert try_stream_to_segy(spec, UPath(mdio_dir), tmp_path / f"cf_{attr_key}.sgy") is None
             assert "CF mask/scale coding" in caplog.text
             del grp["amplitude"].attrs[attr_key]
+
+    @_REQUIRES_OBSTORE
+    def test_unsharded_layout_eligibility(self, tmp_path: Path) -> None:
+        """Reject strict reads, v2 and wrapped shards even when Zarr reports no shard shape."""
+        store = tmp_path / "layout.zarr"
+        create = partial(zarr.create_array, shape=(4, 8), chunks=(4, 4), dtype=np.float32)
+        v2 = create(store=store / "v2", zarr_format=2)
+        assert ChunkCodecSpec.for_export(v2) is None
+        strict = create(store=store / "strict", zarr_format=3, config={"read_missing_chunks": False})
+        assert ChunkCodecSpec.for_export(strict) is None
+        with pytest.warns(UserWarning, match="sharding_indexed"):
+            wrapped = create(
+                store=store / "wrapped",
+                serializer=ShardingCodec(chunk_shape=(2, 2)),
+                compressors=[GzipCodec()],
+                zarr_format=3,
+            )
+        assert wrapped.shards is None
+        assert ChunkCodecSpec.for_export(wrapped) is None
+
+        plain = create(store=store / "plain", zarr_format=3)
+        planned = ChunkCodecSpec.for_export(plain)
+        assert planned is not None
+        sharded = create(store=store / "sharded", zarr_format=3, shards=(4, 8))
+        with pytest.raises(RuntimeError, match="layout changed"):
+            ChunkLayout.open_for_export(sharded, planned.geometry)
 
     @_REQUIRES_OBSTORE
     @_REQUIRES_PWRITE
