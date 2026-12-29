@@ -91,7 +91,7 @@ same absolute path on the driver and every worker. They need read and write acce
 to the output directory for the staged file and temporary trace blocks. Identically
 named directories on separate local disks do not work.
 
-### Experimental sharded I/O
+### Experimental streaming I/O
 
 Install `multidimio[sharding]` (also `cloud` for fsspec cloud access). To use a
 built-in template's suggested inner chunk and shard shapes, pass `sharded=True`
@@ -105,15 +105,13 @@ Sharding requires Zarr v3.
 from mdio import mdio_to_segy, segy_to_mdio
 from mdio.builder.template_registry import get_template
 
-# Legacy chunked layout with fsspec (default)
-legacy_template = get_template("PostStack3DTime")
-segy_to_mdio(spec, legacy_template, segy_path, mdio_path)
-mdio_to_segy(spec, mdio_path, out_segy)
+# Existing unsharded Zarr v3 dataset with saved SEG-Y file headers
+mdio_to_segy(spec, mdio_path, out_segy, client="obstore")
 
 # Suggested sharded + chunked layout with obstore
 sharded_template = get_template("PostStack3DTime", sharded=True)
-segy_to_mdio(spec, sharded_template, segy_path, mdio_path, client="obstore")
-mdio_to_segy(spec, mdio_path, out_segy, client="obstore")
+segy_to_mdio(spec, sharded_template, segy_path, sharded_path, client="obstore")
+mdio_to_segy(spec, sharded_path, out_segy, client="obstore")
 ```
 
 ```{note}
@@ -129,10 +127,18 @@ with `-1` for full axes. Assigning `template.full_chunk_shape` still works as
 before. The deprecated `build_dataset()` method uses the legacy getter and
 does not apply `full_shard_shape`.
 
-Pass `client="obstore"` to **both** `segy_to_mdio` and `mdio_to_segy` to use the
-streaming paths. Sharding alone does not select them. For cloud benchmarks, also
-set `MDIO__IMPORT__CLOUD_NATIVE=true` for batched header scans and
-`MDIO__IMPORT__SAVE_SEGY_FILE_HEADER=1` to preserve the file headers for export.
+Pass `client="obstore"` to `mdio_to_segy` to stream from eligible Zarr v3
+arrays, regardless of the ingestion backend. For example, existing unsharded
+`PostStack3DTime` arrays with `(128, 128, 128)` chunks need no conversion.
+Workers prefetch whole chunks along the sample axis for unsharded data or
+read indexed byte ranges for sharded data. Both paths write traces directly
+to the staged SEG-Y file without temporary block files or concatenation.
+Omit `client` to use the standard Dask exporter.
+
+Direct streaming **ingestion** still requires both sharding and `client="obstore"`.
+Set `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER=1` before ingestion to preserve file
+headers for export. For cloud ingestion, set `MDIO__IMPORT__CLOUD_NATIVE=true`
+for batched header scans.
 Guard multiprocessing import and export calls in scripts with `if __name__ == "__main__":`.
 Single-worker runs, interactive sessions, and daemon workers run sequentially in-process.
 Forking after `obstore` is loaded is unsupported — always use `spawn` when creating your own
@@ -145,15 +151,15 @@ backend or `UPath("s3://bucket/input.sgy", skip_signature=True)` with
 into obstore. `SEGY_STORAGE_OPTIONS` applies only to the SEG-Y input and must
 also match the selected backend.
 
-With `client="obstore"`, cloud MDIO metadata and shards use the same native
+With `client="obstore"`, cloud MDIO metadata and data use the same native
 store. An ineligible layout falls back to standard Zarr writes or Dask export
 without switching storage backends. Invalid backend options surface as errors.
 
 Direct export requires POSIX `pwrite`. Windows and strict Zarr
 missing-chunk reads (`array.read_missing_chunks=False`) use the standard exporter.
-MDIO streams selected shard masks and offsets to a bounded worker queue. The
+MDIO streams selected trace masks and offsets to a bounded worker queue. The
 64 MiB mask planning window is a target, not a hard memory limit: if a whole
-shard-aligned strip is larger, MDIO logs its size before reading it.
+chunk- or shard-aligned strip is larger, MDIO logs its size before reading it.
 
 ### `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER`
 

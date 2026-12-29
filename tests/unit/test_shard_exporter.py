@@ -1,4 +1,4 @@
-"""Unit tests for sharded SEG-Y export planning, validation, and fallback gates."""
+"""Unit tests for streaming SEG-Y export planning, validation, and fallback gates."""
 
 from __future__ import annotations
 
@@ -30,7 +30,9 @@ from mdio.converters.type_converter import to_numpy_dtype
 from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy import _shard_exporter
 from mdio.segy import _shard_layout
+from mdio.segy._chunk_reader import chunk_read_buffer_bytes
 from mdio.segy._export_plan import _ExportTaskPlanner
+from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._shard_exporter import _export_worker_bytes
 from mdio.segy._shard_exporter import _plan_export
 from mdio.segy._shard_exporter import try_stream_to_segy
@@ -49,7 +51,7 @@ if TYPE_CHECKING:
 _REQUIRES_OBSTORE = pytest.mark.skipif(find_spec("obstore") is None, reason="requires optional 'obstore' dependency")
 _REQUIRES_PWRITE = pytest.mark.skipif(
     not hasattr(os, "pwrite"),
-    reason="direct sharded SEG-Y export requires POSIX os.pwrite",
+    reason="direct SEG-Y export requires POSIX os.pwrite",
 )
 
 
@@ -68,11 +70,11 @@ def _make_3d_spec() -> SegySpec:
     return spec
 
 
-def _make_minimal_sharded_mdio(mdio_dir: Path, segy_spec: SegySpec) -> Path:
-    """Create a lightweight Zarr v3 sharded MDIO group for unit-testing exporter gates."""
+def _make_minimal_mdio(mdio_dir: Path, segy_spec: SegySpec, *, shards: tuple[int, ...] | None = (4, 4, 8)) -> Path:
+    """Create a lightweight Zarr v3 MDIO group for unit-testing exporter gates."""
     grp = zarr.open_group(mdio_dir, mode="w", zarr_format=3)
     grp.attrs["attributes"] = {"defaultVariableName": "amplitude"}
-    grp.create_array("amplitude", shape=(4, 4, 8), chunks=(2, 2, 4), shards=(4, 4, 8), dtype=np.float32)
+    grp.create_array("amplitude", shape=(4, 4, 8), chunks=(2, 2, 4), shards=shards, dtype=np.float32)
     grp.create_array("headers", shape=(4, 4), chunks=(2, 2), dtype=to_numpy_dtype(build_mdio_header_type(segy_spec)))
     grp.create_array("trace_mask", data=np.ones((4, 4), dtype=bool), chunks=(2, 2))
     file_hdr = grp.create_array("segy_file_header", shape=(), dtype=np.uint8)
@@ -186,6 +188,49 @@ class TestExportPlanning:
         assert plan.blosc_threads >= 1
         assert plan.total is None
         assert [task.spatial_index for task in tasks] == list(np.ndindex(8, 8))
+
+    @_REQUIRES_OBSTORE
+    def test_sharded_worker_budgets_batched_serialization_scratch(self, tmp_path: Path) -> None:
+        """A long 2D sharded row bounds serialization scratch instead of scaling with row length."""
+        arr = zarr.create_array(
+            store=tmp_path / "wide.zarr",
+            shape=(8192, 16384),
+            chunks=(8192, 128),
+            shards=(8192, 16384),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
+        assert codec_spec is not None
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
+
+        # Halving the batch reduces the three serialization buffers, without
+        # changing the sample or read buffers. Both batches exceed decode scratch.
+        mib = 1024**2
+        with patch.object(_shard_exporter, "_SERIALIZATION_BATCH_BYTES", 4 * mib):
+            smaller = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
+        assert abs((worker_bytes - smaller) - 12 * mib) < 3 * trace.itemsize
+        assert _shard_exporter._traces_per_batch(16 * mib) == 1
+
+    @_REQUIRES_OBSTORE
+    def test_unsharded_worker_budgets_prefetch_and_batched_serialization(self, tmp_path: Path) -> None:
+        """A large 2D row needs a full sample buffer but only bounded serialization scratch space."""
+        arr = zarr.create_array(
+            store=tmp_path / "wide.zarr", shape=(8192, 16384), chunks=(8192, 128), dtype=np.float32, zarr_format=3
+        )
+        spec = ChunkCodecSpec.for_export(arr)
+        assert spec is not None
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        worker_bytes = _export_worker_bytes(spec, trace, buffered_header_bytes=0)
+        mib = 1024**2
+        # 512 MiB of samples plus eight 4 MiB reads and at least two nearly 8 MiB serialization buffers.
+        overhead = worker_bytes - WORKER_BASE_BYTES - arr.nbytes
+        assert 32 * mib + 2 * (8 * mib - trace.itemsize) <= overhead < 64 * mib
+        assert chunk_read_buffer_bytes(8 * mib, 32) == 64 * mib
+        assert chunk_read_buffer_bytes(128 * mib, 32) == 128 * mib
 
     @_REQUIRES_OBSTORE
     def test_export_worker_bytes_budgets_fine_chunk_shard_indices(self, tmp_path: Path) -> None:
@@ -314,7 +359,7 @@ class TestShardedExportValidationAndGates:
     ) -> None:
         """Missing Zarr internals and CF mask/scale attributes cause direct export to fall back."""
         spec = _make_3d_spec()
-        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "gates.mdio", spec)
+        mdio_dir = _make_minimal_mdio(tmp_path / "gates.mdio", spec)
 
         with (
             patch.object(_shard_layout, "_ZARR_INTERNALS_AVAILABLE", False),
@@ -363,7 +408,7 @@ class TestShardedExportValidationAndGates:
     def test_error_conditions_match_dask_path(self, tmp_path: Path) -> None:
         """Empty mask, shape mismatch, and missing segy_file_header raise expected errors."""
         spec = _make_3d_spec()
-        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "err.mdio", spec)
+        mdio_dir = _make_minimal_mdio(tmp_path / "err.mdio", spec)
 
         with pytest.raises(ValueError, match="Selection mask and trace mask shapes do not match"):
             try_stream_to_segy(spec, UPath(mdio_dir), tmp_path / "m.sgy", np.ones((2, 2), dtype=bool))
@@ -380,10 +425,31 @@ class TestShardedExportValidationAndGates:
 
     @_REQUIRES_OBSTORE
     @_REQUIRES_PWRITE
+    def test_unsharded_read_failure_preserves_destination(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed object GET must not be treated as an absent fill chunk or trigger Dask."""
+        monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "1")
+        spec = _make_3d_spec()
+        mdio_dir = _make_minimal_mdio(tmp_path / "chunked.mdio", spec, shards=None)
+        output = tmp_path / "existing.sgy"
+        output.write_bytes(b"original")
+        with (
+            patch("obstore.get_async", side_effect=PermissionError("chunk access denied")),
+            patch.object(mdio_converter, "_export_with_dask") as fallback,
+            pytest.raises(PermissionError, match="chunk access denied"),
+        ):
+            mdio_to_segy(spec, mdio_dir, output, client="obstore")
+        fallback.assert_not_called()
+        assert output.read_bytes() == b"original"
+        assert not list(tmp_path.glob(".existing.sgy.*.tmp"))
+
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
     def test_atomic_cleanup_on_worker_failure(self, tmp_path: Path) -> None:
         """Mid-export worker errors leave neither output_path nor stray .tmp staging files."""
         spec = _make_3d_spec()
-        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "fail.mdio", spec)
+        mdio_dir = _make_minimal_mdio(tmp_path / "fail.mdio", spec)
         failed_out = tmp_path / "failed_out.sgy"
 
         with (
@@ -400,7 +466,7 @@ class TestShardedExportValidationAndGates:
     def test_worker_trace_count_checked_against_plan(self, tmp_path: Path) -> None:
         """Worker reports cannot determine their own expected output size."""
         spec = _make_3d_spec()
-        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "short.mdio", spec)
+        mdio_dir = _make_minimal_mdio(tmp_path / "short.mdio", spec)
         with (
             patch.object(_shard_exporter, "_export_column", return_value=15),
             pytest.raises(RuntimeError, match="wrote 15 traces, expected 16"),
@@ -412,7 +478,7 @@ class TestShardedExportValidationAndGates:
     def test_incomplete_writes_preserve_output(self, tmp_path: Path) -> None:
         """Reject short output even when the source reports all traces live."""
         spec = _make_3d_spec()
-        mdio_dir = _make_minimal_sharded_mdio(tmp_path / "bad_blocks.mdio", spec)
+        mdio_dir = _make_minimal_mdio(tmp_path / "bad_blocks.mdio", spec)
         output = tmp_path / "existing.sgy"
         output.write_bytes(b"original")
         with (
