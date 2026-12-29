@@ -69,6 +69,7 @@ logger = logging.getLogger(__name__)
 
 _UNSUPPORTED_CF_ATTR_KEYS = ("scale_factor", "add_offset", "missing_value", "_Unsigned")
 _FILL_FLOATS = (struct.Struct("<f"), struct.Struct("<d"))
+_SERIALIZATION_BATCH_BYTES = 8 * 1024**2
 # Fetch headers per live inner block instead of the full shard bounding box when live block fill
 # density falls below 50%, avoiding read amplification on sparse selection masks.
 _SPARSE_HEADER_BBOX_RATIO = 0.5
@@ -128,6 +129,11 @@ class _ExportWorkerState:
     layout: ShardLayout
 
 
+def _traces_per_batch(trace_byte_size: int) -> int:
+    """Bound SEG-Y serialization buffers even when one row spans the entire block."""
+    return max(1, _SERIALIZATION_BATCH_BYTES // trace_byte_size)
+
+
 def _export_worker_bytes(
     spec: ShardCodecSpec,
     trace: TraceSpec,
@@ -146,11 +152,15 @@ def _export_worker_bytes(
     header_region_bytes = shard_traces * buffered_header_bytes
     index_bytes = column_index_bytes(spec, n_samples)
     # Edge chunks still decode at the full, padded Zarr shape. Budget both sets of
-    # encoded ranges at raw size alongside the trace buffer and one decoded chunk.
+    # encoded ranges at raw size alongside the trace buffer and scratch memory.
     chunk_bytes = math.prod(spec.chunk_shape) * spec.dtype.itemsize
     chunks_per_trace = -(-n_samples // spec.chunk_shape[-1])
-    block_pipeline_bytes = (2 * chunks_per_trace + 1) * chunk_bytes + block_traces * trace_bytes
-    return WORKER_BASE_BYTES + header_region_bytes + index_bytes + block_pipeline_bytes
+    read_bytes = index_bytes + 2 * chunks_per_trace * chunk_bytes
+    # Decoding holds a padded chunk and its live selection. Afterwards, create_traces
+    # holds a structured array, with either serialized bytes or conversion buffers.
+    batch_traces = min(eff_chunk[-1], _traces_per_batch(trace.itemsize))
+    scratch_bytes = max(2 * chunk_bytes, 3 * batch_traces * trace.itemsize)
+    return WORKER_BASE_BYTES + header_region_bytes + read_bytes + scratch_bytes + block_traces * trace_bytes
 
 
 def _plan_export(
@@ -250,6 +260,7 @@ def _decode_and_write_block(  # noqa: PLR0913
         width = min(chunk_depth, n_samples - start)
         decoded = layout.decode_chunk(raw_bytes)
         samples_buf[:, start : start + width] = decoded[..., :width][live_positions]
+        del decoded, raw_bytes
 
     block_headers_live = block_headers[live_positions]
 
@@ -257,17 +268,16 @@ def _decode_and_write_block(  # noqa: PLR0913
     row_counts = np.asarray(block_live.sum(axis=-1, dtype=np.int64))
     starts = np.asarray(row_cursors[outer_slices])
 
+    batch_size = _traces_per_batch(config.trace_byte_size)
     cursor = 0
     for outer_local in np.ndindex(block_live.shape[:-1]):
         cnt = int(row_counts[outer_local])
-        if cnt == 0:
-            continue
         trace_off = int(starts[outer_local])
-        raw_segy = config.segy_factory.create_traces(
-            block_headers_live[cursor : cursor + cnt],
-            samples_buf[cursor : cursor + cnt],
-        )
-        _pwrite_all(fd, raw_segy, config.base_offset + trace_off * config.trace_byte_size)
+        for offset in range(0, cnt, batch_size):
+            batch = slice(cursor + offset, cursor + min(offset + batch_size, cnt))
+            raw_segy = config.segy_factory.create_traces(block_headers_live[batch], samples_buf[batch])
+            _pwrite_all(fd, raw_segy, config.base_offset + (trace_off + offset) * config.trace_byte_size)
+            del raw_segy
         cursor += cnt
 
     # Blocks are visited in C order. Advance the row cursors once per block

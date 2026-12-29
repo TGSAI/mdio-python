@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import stat
 from importlib.util import find_spec
@@ -28,10 +29,13 @@ from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy import _shard_exporter
 from mdio.segy import _shard_layout
 from mdio.segy._export_plan import _ShardTaskPlanner
+from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._shard_exporter import _export_worker_bytes
 from mdio.segy._shard_exporter import _plan_export
+from mdio.segy._shard_exporter import _traces_per_batch
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy._shard_layout import ShardCodecSpec
+from mdio.segy._shard_reader import column_index_bytes
 from mdio.segy.creation import staged_local_segy_path
 from mdio.segy.utilities import build_mdio_header_type
 
@@ -181,6 +185,37 @@ class TestExportPlanning:
         assert plan.blosc_threads >= 1
         assert plan.total is None
         assert [task.shard_spatial for task in tasks] == list(np.ndindex(8, 8))
+
+    @_REQUIRES_OBSTORE
+    def test_sharded_worker_budgets_batched_serialization_scratch(self, tmp_path: Path) -> None:
+        """A long 2D sharded row bounds serialization scratch instead of scaling with row length."""
+        arr = zarr.create_array(
+            store=tmp_path / "wide.zarr",
+            shape=(8192, 16384),
+            chunks=(8192, 128),
+            shards=(8192, 16384),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
+        assert codec_spec is not None
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
+
+        n_samples = codec_spec.metadata.shape[-1]
+        chunk_bytes = math.prod(codec_spec.chunk_shape) * codec_spec.dtype.itemsize
+        chunks_per_trace = -(-n_samples // codec_spec.chunk_shape[-1])
+        read_bytes = column_index_bytes(codec_spec, n_samples) + 2 * chunks_per_trace * chunk_bytes
+        batch_traces = _traces_per_batch(trace.itemsize)
+        expected_scratch = 3 * batch_traces * trace.itemsize
+        trace_buf_bytes = codec_spec.chunk_shape[0] * trace.itemsize
+
+        assert batch_traces < codec_spec.chunk_shape[0]
+        assert expected_scratch > 2 * chunk_bytes
+        assert expected_scratch <= 3 * 8 * 1024**2
+        assert _traces_per_batch(16 * 1024**2) == 1
+        assert worker_bytes == WORKER_BASE_BYTES + read_bytes + expected_scratch + trace_buf_bytes
 
     @_REQUIRES_OBSTORE
     def test_export_worker_bytes_budgets_fine_chunk_shard_indices(self, tmp_path: Path) -> None:

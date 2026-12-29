@@ -246,8 +246,8 @@ class TestShardedExportParity:
         mdio_to_segy(spec, mdio_dir, via_obstore, selection_mask=mask, client="obstore")
         assert _sha256(via_obstore) == _sha256(dask_masked)
 
-    def test_2d_full_and_masked_parity(self, tmp_path: Path) -> None:
-        """2D sharded volume full and masked exports match Dask byte-for-byte."""
+    def test_2d_full_and_masked_parity(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """2D sharded volume full and masked exports match Dask, including rows split across writes."""
         spec = _make_spec([HeaderField(name="cdp", byte=21, format=ScalarType.INT32)])
         src_sgy, mdio_dir = _build_mdio(
             tmp_path,
@@ -262,7 +262,14 @@ class TestShardedExportParity:
         )
         mask = np.zeros(zarr.open_array(mdio_dir / "trace_mask", mode="r").shape, dtype=bool)
         mask[3:12] = True
-        _assert_full_and_masked_parity(spec, src_sgy, mdio_dir, tmp_path, "2d", mask)
+        monkeypatch.setenv("MDIO__EXPORT__CPU_COUNT", "1")
+        batch_bytes = 2 * spec.trace.itemsize
+        with (
+            patch("mdio.segy._shard_exporter._SERIALIZATION_BATCH_BYTES", batch_bytes),
+            patch("os.pwrite", wraps=os.pwrite) as write,
+        ):
+            _assert_full_and_masked_parity(spec, src_sgy, mdio_dir, tmp_path, "2d", mask)
+        assert max(len(call.args[1]) for call in write.call_args_list) == batch_bytes
 
     def test_4d_gather_parity(self, tmp_path: Path) -> None:
         """4D sharded gather export matches Dask byte-for-byte."""
