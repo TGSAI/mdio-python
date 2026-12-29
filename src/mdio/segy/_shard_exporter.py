@@ -1,14 +1,7 @@
-"""Direct streaming Zarr v3 sharded export to local SEG-Y via ``obstore`` and ``os.pwrite``.
+"""Direct streaming Zarr v3 export to local SEG-Y via ``obstore`` and ``os.pwrite``.
 
-Mirrors the direct streaming ingestion path in :mod:`mdio.segy._shard_writer`:
-
-- Opens the Zarr v3 sharded data array via :class:`~mdio.segy._shard_layout.ShardLayout` and
-  reads trailing shard indices and coalesced inner-chunk byte ranges concurrently through Rust
-  ``obstore`` (S3, GCS, Azure, local, memory).
-- Streams one inner-chunk spatial block at a time with one-block async prefetch.
-- Streams exact C-order trace offsets from ``trace_mask`` and writes serialized SEG-Y trace
-  bytes directly to their final offsets in ``output_path`` via ``os.pwrite``, eliminating temporary
-  block files and the serial ``concat_files`` merge pass.
+Each task owns a spatial column of storage objects. Read whole chunks or indexed shard
+ranges, then write live traces in C order directly to their planned offsets.
 """
 
 from __future__ import annotations
@@ -19,6 +12,7 @@ import logging
 import math
 import os
 import struct
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -31,14 +25,17 @@ from zarr import open_group as zarr_open_group
 from mdio.api.io import _zarr_target
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
+from mdio.segy._chunk_reader import chunk_read_buffer_bytes
+from mdio.segy._chunk_reader import iter_chunk_column
 from mdio.segy._export_plan import _ExportTaskPlanner
-from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import PoolJob
 from mdio.segy._pool import PoolPlan
 from mdio.segy._pool import blosc_threads_per_worker
 from mdio.segy._pool import iter_tasks
 from mdio.segy._pool import memory_bounded_worker_count
+from mdio.segy._shard_layout import ChunkCodecSpec
+from mdio.segy._shard_layout import ChunkLayout
 from mdio.segy._shard_layout import ShardCodecSpec
 from mdio.segy._shard_layout import ShardLayout
 from mdio.segy._shard_reader import column_index_bytes
@@ -48,6 +45,7 @@ from mdio.segy.utilities import project_headers_array
 from mdio.segy.utilities import resolve_projected_header_dtype
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from collections.abc import Iterable
     from collections.abc import Iterator
     from pathlib import Path
@@ -63,7 +61,7 @@ if TYPE_CHECKING:
     from mdio.api.io import MDIOStore
     from mdio.segy._export_plan import _ExportTask
     from mdio.segy._shard_layout import ShardGeometry
-    from mdio.segy._shard_reader import EncodedBlock
+    from mdio.segy._shard_reader import BlockSlices
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +124,7 @@ class _ExportWorkerState:
 
     config: _ExportWorkerConfig
     header_array: zarr_Array[Any]
-    layout: ShardLayout
+    layout: ChunkLayout
 
 
 def _traces_per_batch(trace_byte_size: int) -> int:
@@ -135,27 +133,27 @@ def _traces_per_batch(trace_byte_size: int) -> int:
 
 
 def _export_worker_bytes(
-    spec: ShardCodecSpec,
+    spec: ChunkCodecSpec,
     trace: TraceSpec,
     *,
     buffered_header_bytes: int,
 ) -> int:
-    """Estimate peak resident bytes of one streaming sharded export worker."""
+    """Estimate peak resident bytes of one streaming export worker."""
     n_samples = spec.metadata.shape[-1]
     spatial_shape = spec.metadata.shape[:-1]
     raw_trace_bytes = n_samples * spec.dtype.itemsize + trace.header.itemsize
     trace_bytes = max(raw_trace_bytes, trace.itemsize)
-    eff_shard = tuple(min(s, n) for s, n in zip(spec.shard_shape[:-1], spatial_shape, strict=True))
+    eff_region = tuple(min(s, n) for s, n in zip(spec.geometry.spatial_block, spatial_shape, strict=True))
     eff_chunk = tuple(min(c, n) for c, n in zip(spec.chunk_shape[:-1], spatial_shape, strict=True))
-    shard_traces = math.prod(eff_shard)
     block_traces = math.prod(eff_chunk)
-    header_region_bytes = shard_traces * buffered_header_bytes
-    index_bytes = column_index_bytes(spec, n_samples)
-    # Edge chunks still decode at the full, padded Zarr shape. Budget both sets of
-    # encoded ranges at raw size alongside the trace buffer and scratch memory.
+    header_region_bytes = math.prod(eff_region) * buffered_header_bytes
+    # Edge chunks still decode at the full, padded Zarr shape.
     chunk_bytes = math.prod(spec.chunk_shape) * spec.dtype.itemsize
     chunks_per_trace = -(-n_samples // spec.chunk_shape[-1])
-    read_bytes = index_bytes + 2 * chunks_per_trace * chunk_bytes
+    if isinstance(spec, ShardCodecSpec):
+        read_bytes = column_index_bytes(spec, n_samples) + 2 * chunks_per_trace * chunk_bytes
+    else:
+        read_bytes = chunk_read_buffer_bytes(chunk_bytes, chunks_per_trace)
     # Decoding holds a padded chunk and its live selection. Afterwards, create_traces
     # holds a structured array, with either serialized bytes or conversion buffers.
     batch_traces = min(eff_chunk[-1], _traces_per_batch(trace.itemsize))
@@ -179,13 +177,13 @@ def _plan_export(
         export_cpus,
         worker_bytes,
         memory=virtual_memory(),
-        label="sharded export",
+        label="streaming export",
     )
     initial = [first, *itertools.islice(remaining, capacity)]
     num_tasks = len(initial) if len(initial) <= capacity else None
     num_workers = min(len(initial), capacity)
     blosc_threads = blosc_threads_per_worker(export_cpus, num_workers)
-    plan = PoolPlan(num_workers, num_tasks, "shard", "Exporting shards", blosc_threads=blosc_threads)
+    plan = PoolPlan(num_workers, num_tasks, "column", "Exporting trace columns", blosc_threads=blosc_threads)
     return plan, itertools.chain(initial, remaining)
 
 
@@ -216,7 +214,7 @@ def _build_export_worker_state(
     return _ExportWorkerState(
         config=config,
         header_array=zarr_group.get_array("headers"),
-        layout=ShardLayout.open(data_array, config.geometry, read_only=True),
+        layout=ChunkLayout.open_for_export(data_array, config.geometry),
     )
 
 
@@ -225,7 +223,7 @@ def _read_projected_headers(
     origin_slices: tuple[slice, ...],
     local_slices: tuple[slice, ...],
 ) -> NDArray[Any]:
-    """Read a shard-local slice of headers and project onto the export layout."""
+    """Read a column-local slice of headers and project onto the export layout."""
     global_slices = tuple(
         slice(origin.start + local.start, origin.start + local.stop)
         for origin, local in zip(origin_slices, local_slices, strict=True)
@@ -237,15 +235,15 @@ def _decode_and_write_block(  # noqa: PLR0913
     *,
     state: _ExportWorkerState,
     fd: int,
-    fetched: EncodedBlock,
+    fetched: Iterable[tuple[int, memoryview]],
     block_slices: tuple[slice, ...],
-    shard_live_mask: NDArray[np.bool_],
+    live_mask: NDArray[np.bool_],
     row_cursors: NDArray[np.int64],
     block_headers: NDArray[Any],
 ) -> int:
-    """Decode one inner spatial block's chunks and ``os.pwrite`` serialized traces to final offsets."""
+    """Decode one spatial block's chunks and write serialized traces to final offsets."""
     layout = state.layout
-    block_live = shard_live_mask[block_slices]
+    block_live = live_mask[block_slices]
     live_positions = np.nonzero(block_live)
     n_live = len(live_positions[0])
     if n_live == 0:
@@ -286,18 +284,33 @@ def _decode_and_write_block(  # noqa: PLR0913
     return n_live
 
 
+def _iter_export_blocks(
+    layout: ChunkLayout,
+    spatial: tuple[int, ...],
+    live_blocks: list[BlockSlices],
+    n_samples: int,
+) -> Generator[tuple[BlockSlices, Iterable[tuple[int, memoryview]]]]:
+    """Yield encoded sample chunks for each live spatial block in C order."""
+    if isinstance(layout, ShardLayout):
+        yield from iter_shard_blocks(layout, spatial, live_blocks, n_samples)
+    else:
+        # A standalone chunk column contains exactly one spatial block.
+        with closing(iter_chunk_column(layout, spatial, n_samples)) as chunks:
+            yield live_blocks[0], chunks
+
+
 def _export_column(state: _ExportWorkerState, task: _ExportTask) -> int:
-    """Export one spatial shard column by pipelining ``obstore`` range GETs, decode, and ``pwrite``."""
+    """Export one spatial column by pipelining ``obstore`` reads, decode, and ``pwrite``."""
     config = state.config
     layout = state.layout
-    shard_live_mask = task.unpack_mask()
+    live_mask = task.unpack_mask()
     chunk_spatial = layout.spec.chunk_shape[:-1]
-    chunks = ChunkIterator(shard_live_mask.shape, chunk_spatial).iter_slices()
-    live_blocks = [block for block in chunks if shard_live_mask[block].any()]
+    chunks = ChunkIterator(live_mask.shape, chunk_spatial).iter_slices()
+    live_blocks = [block for block in chunks if live_mask[block].any()]
 
     # Fetch and project headers once for dense shards; for sparse masks (<50% bbox fill), fetch
     # per live inner block so dead header chunks inside the bounding box are not read needlessly.
-    ndim_spatial = len(shard_live_mask.shape)
+    ndim_spatial = live_mask.ndim
     hdr_starts = tuple(min(bs[d].start for bs in live_blocks) for d in range(ndim_spatial))
     hdr_stops = tuple(max(bs[d].stop for bs in live_blocks) for d in range(ndim_spatial))
     bbox_blocks = math.prod(-(-(hdr_stops[d] - hdr_starts[d]) // chunk_spatial[d]) for d in range(ndim_spatial))
@@ -308,7 +321,7 @@ def _export_column(state: _ExportWorkerState, task: _ExportTask) -> int:
 
     traces_written = 0
     row_cursors = task.row_start.copy()
-    blocks = iter_shard_blocks(layout, task.spatial_index, live_blocks, config.geometry.shape[-1])
+    blocks = _iter_export_blocks(layout, task.spatial_index, live_blocks, config.geometry.shape[-1])
     fd = os.open(config.output_path, os.O_WRONLY)
     try:
         for block_slices, fetched in blocks:
@@ -324,7 +337,7 @@ def _export_column(state: _ExportWorkerState, task: _ExportTask) -> int:
                 fd=fd,
                 fetched=fetched,
                 block_slices=block_slices,
-                shard_live_mask=shard_live_mask,
+                live_mask=live_mask,
                 row_cursors=row_cursors,
                 block_headers=block_headers,
             )
@@ -353,18 +366,18 @@ def _run_export_tasks(
 
     written = sum(iter_tasks(job, counted_tasks(), plan, local_state=local))
     if next(tasks, None) is not None:
-        msg = "Sharded export stopped before consuming all planned tasks."
+        msg = "Streaming export stopped before consuming all planned tasks."
         raise RuntimeError(msg)
     if written != expected:
-        msg = f"Sharded export wrote {written} traces, expected {expected}."
+        msg = f"Streaming export wrote {written} traces, expected {expected}."
         raise RuntimeError(msg)
     return expected
 
 
-def _resolve_sharded_store(
+def _resolve_export_store(
     zarr_group: zarr_Group,
-) -> tuple[str, zarr_Array[Any], ShardCodecSpec] | None:
-    """Validate MDIO Zarr group eligibility for direct shard reads."""
+) -> tuple[str, zarr_Array[Any], ChunkCodecSpec] | None:
+    """Validate MDIO Zarr group eligibility for direct reads."""
     attributes = zarr_group.attrs.get("attributes")
     if not isinstance(attributes, dict) or "defaultVariableName" not in attributes:
         logger.warning("MDIO store lacks 'attributes.defaultVariableName'; falling back to standard Dask export.")
@@ -379,19 +392,15 @@ def _resolve_sharded_store(
         return None
 
     data_array = zarr_group.get_array(default_variable_name)
-    if data_array.shards is None:
-        warn_unsharded_obstore_fallback("export", "Dask export")
-        return None
-
     if _has_unsupported_cf_coding(data_array):
         logger.warning(
-            "Sharded array %r uses CF mask/scale coding unsupported by direct obstore export; "
+            "Array %r uses CF mask/scale coding unsupported by direct obstore export; "
             "falling back to standard Dask export.",
             default_variable_name,
         )
         return None
 
-    spec = ShardCodecSpec.from_array(data_array, read_only=True)
+    spec = ChunkCodecSpec.for_export(data_array)
     if spec is None:
         return None
     return default_variable_name, data_array, spec
@@ -403,7 +412,7 @@ def try_stream_to_segy(
     output_path: Path,
     selection_mask: NDArray[np.bool_] | None = None,
 ) -> int | None:
-    """Attempt direct streaming ``obstore`` export for a Zarr v3 sharded MDIO store.
+    """Attempt direct streaming ``obstore`` export for a chunked or sharded Zarr v3 MDIO store.
 
     Propagates ``MDIOMissingVariableError`` from :func:`prepare_segy_file_headers` when
     ``segy_file_header`` is absent from the store. Incomplete ingestion or a mismatch
@@ -427,7 +436,7 @@ def try_stream_to_segy(
         return None
 
     store, storage_options = _zarr_target(input_path)
-    # Sharded stores are exclusively Zarr v3 (never rely on v2 consolidated metadata).
+    # Inspect the actual array metadata without relying on consolidated metadata.
     zarr_group = zarr_open_group(
         store,
         mode="r",
@@ -435,7 +444,7 @@ def try_stream_to_segy(
         use_consolidated=False,
     )
 
-    resolved = _resolve_sharded_store(zarr_group)
+    resolved = _resolve_export_store(zarr_group)
     if resolved is None:
         return None
     default_variable_name, data_array, codec_spec = resolved
@@ -450,7 +459,7 @@ def try_stream_to_segy(
     if trace_mask.shape != data_array.shape[:-1] or header_array.shape != trace_mask.shape:
         msg = f"Shape mismatch: samples {data_array.shape}, headers {header_array.shape}, mask {trace_mask.shape}."
         raise ValueError(msg)
-    planner = _ExportTaskPlanner(trace_mask, selection_mask, codec_spec.shard_shape[:-1])
+    planner = _ExportTaskPlanner(trace_mask, selection_mask, codec_spec.geometry.spatial_block)
     base_offset = len(file_header)
     trace = factory.spec.trace
     trace_byte_size = trace.itemsize

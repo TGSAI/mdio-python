@@ -1,4 +1,4 @@
-"""Integration parity and fallback tests for ``obstore``-backed streaming sharded SEG-Y export."""
+"""Integration parity and fallback tests for ``obstore``-backed streaming SEG-Y export."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 _REQUIRES_OBSTORE = pytest.mark.skipif(find_spec("obstore") is None, reason="requires optional 'obstore' dependency")
 _REQUIRES_PWRITE = pytest.mark.skipif(
     not hasattr(os, "pwrite"),
-    reason="direct sharded SEG-Y export requires POSIX os.pwrite",
+    reason="direct SEG-Y export requires POSIX os.pwrite",
 )
 _3D_FIELDS = [
     HeaderField(name="inline", byte=189, format=ScalarType.INT32),
@@ -175,7 +175,7 @@ def _assert_full_and_masked_parity(  # noqa: PLR0913
 
 @_REQUIRES_OBSTORE
 @_REQUIRES_PWRITE
-class TestShardedExportParity:
+class TestStreamingExportParity:
     """Bit-exact parity between streaming ``obstore`` export and reference Dask export."""
 
     def test_header_failure_after_shard_commit_blocks_export(self, tmp_path: Path) -> None:
@@ -246,8 +246,11 @@ class TestShardedExportParity:
         mdio_to_segy(spec, mdio_dir, via_obstore, selection_mask=mask, client="obstore")
         assert _sha256(via_obstore) == _sha256(dask_masked)
 
-    def test_2d_full_and_masked_parity(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """2D sharded volume full and masked exports match Dask, including rows split across writes."""
+    @pytest.mark.parametrize("shard_shape", [(8, 12), None], ids=["sharded", "chunked"])
+    def test_2d_full_and_masked_parity(
+        self, tmp_path: Path, shard_shape: tuple[int, int] | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """2D full and masked exports match Dask, including rows split across writes."""
         spec = _make_spec([HeaderField(name="cdp", byte=21, format=ScalarType.INT32)])
         src_sgy, mdio_dir = _build_mdio(
             tmp_path,
@@ -257,7 +260,7 @@ class TestShardedExportParity:
             n_samples=14,
             template_name="PostStack2DTime",
             chunk_shape=(4, 6),
-            shard_shape=(8, 12),
+            shard_shape=shard_shape,
             seed=11,
         )
         mask = np.zeros(zarr.open_array(mdio_dir / "trace_mask", mode="r").shape, dtype=bool)
@@ -475,13 +478,83 @@ class TestShardedExportParity:
             assert try_stream_to_segy(spec, UPath(mdio_dir), daemon_out) == src_sgy.stat().st_size
         assert _sha256(daemon_out) == _sha256(src_sgy)
 
+    def test_unsharded_128_cube_full_and_masked_parity(self, tmp_path: Path) -> None:
+        """Purely chunked 128-cube Zarr v3 store streams directly with full and masked parity."""
+        spec = _make_spec(_3D_FIELDS)
+        # Shape (4, 4, 136) with default 128^3 chunks: 2 time chunks ([0:128] full, [128:136] edge).
+        src_sgy, mdio_dir = _build_mdio(
+            tmp_path,
+            "unsharded_128",
+            spec,
+            header_columns=_make_3d_headers(
+                [1, 2, 3, 4],
+                [10, 11, 12, 13],
+                drop_pred=lambda il, xl: il == 2 and xl == 11,
+            ),
+            n_samples=136,
+            template_name="PostStack3DTime",
+            chunk_shape=(128, 128, 128),
+            shard_shape=None,
+            seed=47,
+        )
+        data_array = zarr.open_array(mdio_dir / "amplitude", mode="r")
+        assert data_array.chunks == (128, 128, 128)
+        assert data_array.shards is None
+
+        mask = np.zeros((4, 4), dtype=bool)
+        mask[1:4, 0:3] = True
+        mask[2, 2] = False
+        expected = _assert_full_and_masked_parity(spec, src_sgy, mdio_dir, tmp_path, "u128", mask)
+
+        output = tmp_path / "public_obstore.sgy"
+        with (
+            patch("mdio.converters.mdio._export_with_dask") as dask_export,
+            patch("mdio.converters.mdio.concat_files") as concat,
+            patch("os.pwrite", wraps=os.pwrite) as pwrite,
+        ):
+            mdio_to_segy(spec, mdio_dir, output, selection_mask=mask, client="obstore")
+        dask_export.assert_not_called()
+        concat.assert_not_called()
+        pwrite.assert_called()
+        assert _sha256(output) == _sha256(expected)
+
+    def test_unsharded_multichunk_elided_and_sparse_parity(self, tmp_path: Path) -> None:
+        """Unsharded multi-chunk edges, missing all-fill chunks, and sparse traces match Dask."""
+        spec = _make_spec(_3D_FIELDS)
+        headers = _make_3d_headers(
+            range(1, 8), range(10, 16), drop_pred=lambda il, xl: (il <= 3 and xl >= 13) or (il == 5 and xl == 11)
+        )
+        samples = np.random.default_rng(53).standard_normal((len(headers["inline"]), 13)).astype(np.float32)
+        samples[:9, 5:10] = np.nan  # First spatial block, middle time chunk.
+        src_sgy, mdio_dir = _build_mdio(
+            tmp_path,
+            "unsharded_multi",
+            spec,
+            header_columns=headers,
+            n_samples=13,
+            template_name="PostStack3DTime",
+            chunk_shape=(3, 3, 5),
+            shard_shape=None,
+            samples=samples,
+        )
+        first = mdio_dir / "amplitude" / "c" / "0" / "0"
+        assert (first / "0").exists()
+        assert not (first / "1").exists()
+        assert (first / "2").exists()
+        sparse_mask = np.zeros((7, 6), dtype=bool)
+        sparse_mask[[0, 0, 4, 4, 6], [0, 4, 1, 4, 5]] = True
+        _assert_full_and_masked_parity(spec, src_sgy, mdio_dir, tmp_path, "umulti", sparse_mask)
+
 
 class TestShardedExportFallbacks:
     """End-to-end dispatch and fallback tests that run across POSIX and Windows."""
 
     @_REQUIRES_OBSTORE
     @_REQUIRES_PWRITE
-    def test_unsigned_samples_use_cf_decoding(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    @pytest.mark.parametrize("shard_shape", [(2, 2, 8), None], ids=["sharded", "chunked"])
+    def test_unsigned_samples_use_cf_decoding(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, shard_shape: tuple[int, int, int] | None
+    ) -> None:
         """Signed storage of unsigned samples must export 65535, not -1."""
         spec = _make_spec(_3D_FIELDS)
         src, mdio_dir = _build_mdio(
@@ -492,7 +565,7 @@ class TestShardedExportFallbacks:
             n_samples=8,
             template_name="PostStack3DTime",
             chunk_shape=(2, 2, 4),
-            shard_shape=(2, 2, 8),
+            shard_shape=shard_shape,
             samples=np.full((4, 8), 65535, dtype=np.float32),
         )
         group = zarr.open_group(mdio_dir, mode="r+")
@@ -500,7 +573,7 @@ class TestShardedExportFallbacks:
             "amplitude",
             data=np.full((2, 2, 8), -1, dtype=np.int16),
             chunks=(2, 2, 4),
-            shards=(2, 2, 8),
+            shards=shard_shape,
             dimension_names=("inline", "crossline", "time"),
             attributes={"_Unsigned": "true"},
             overwrite=True,
@@ -602,12 +675,12 @@ class TestShardedExportFallbacks:
         assert _sha256(fsspec_out) == _sha256(src_sgy)
 
     @_REQUIRES_OBSTORE
-    def test_unsharded_store_warns_and_falls_back(
+    def test_unsharded_ingest_warns_and_export_streams_directly(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Unsharded MDIO warns and falls back to standard Zarr writes and Dask export."""
+        """Unsharded MDIO warns on obstore ingest; export streams on POSIX and falls back without os.pwrite."""
         spec = _make_spec(_3D_FIELDS)
         with caplog.at_level(logging.WARNING, logger="mdio.segy._obstore"):
             src_sgy, mdio_dir = _build_mdio(
@@ -627,8 +700,10 @@ class TestShardedExportFallbacks:
         out_sgy = tmp_path / "out.sgy"
         with caplog.at_level(logging.WARNING, logger="mdio.segy"):
             mdio_to_segy(spec, mdio_dir, out_sgy, client="obstore")
-        expected_msg = "unsharded" if hasattr(os, "pwrite") else "os.pwrite"
-        assert expected_msg in caplog.text
+        if hasattr(os, "pwrite"):
+            assert "falling back" not in caplog.text
+        else:
+            assert "os.pwrite" in caplog.text
         assert _sha256(out_sgy) == _sha256(src_sgy)
 
     @_REQUIRES_OBSTORE

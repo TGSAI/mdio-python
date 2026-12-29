@@ -70,7 +70,7 @@ def mdio_to_segy(
             with no live traces raises ``ValueError``.
         client: Execution/storage client. ``None`` (default) uses the fsspec backend with Dask's
             local threaded scheduler. Pass ``"obstore"`` to opt into the experimental direct
-            streaming exporter for sharded Zarr v3 stores. Cloud paths use native obstore
+            streaming exporter for chunked or sharded Zarr v3 stores. Cloud paths use native obstore
             options even when the layout requires a fallback to Dask. Pass a Dask
             ``distributed.Client`` to export across a distributed cluster. The driver and
             all workers must share the output directory at the same absolute path.
