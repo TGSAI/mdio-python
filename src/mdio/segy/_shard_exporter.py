@@ -31,7 +31,7 @@ from zarr import open_group as zarr_open_group
 from mdio.api.io import _zarr_target
 from mdio.core.config import MDIOSettings
 from mdio.core.indexing import ChunkIterator
-from mdio.segy._export_plan import _ShardTaskPlanner
+from mdio.segy._export_plan import _ExportTaskPlanner
 from mdio.segy._obstore import warn_unsharded_obstore_fallback
 from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._pool import PoolJob
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from zarr.storage import ObjectStore as ZarrObjectStore
 
     from mdio.api.io import MDIOStore
-    from mdio.segy._export_plan import _ShardExportTask
+    from mdio.segy._export_plan import _ExportTask
     from mdio.segy._shard_layout import ShardGeometry
     from mdio.segy._shard_reader import EncodedBlock
 
@@ -154,11 +154,11 @@ def _export_worker_bytes(
 
 
 def _plan_export(
-    tasks: Iterable[_ShardExportTask],
+    tasks: Iterable[_ExportTask],
     export_cpus: int,
     *,
     worker_bytes: int,
-) -> tuple[PoolPlan, Iterator[_ShardExportTask]]:
+) -> tuple[PoolPlan, Iterator[_ExportTask]]:
     """Size the pool and look ahead at most one task beyond its RAM-bounded capacity."""
     remaining = iter(tasks)
     first = next(remaining, None)
@@ -276,7 +276,7 @@ def _decode_and_write_block(  # noqa: PLR0913
     return n_live
 
 
-def _export_shard_with_state(state: _ExportWorkerState, task: _ShardExportTask) -> int:
+def _export_column(state: _ExportWorkerState, task: _ExportTask) -> int:
     """Export one spatial shard column by pipelining ``obstore`` range GETs, decode, and ``pwrite``."""
     config = state.config
     layout = state.layout
@@ -297,8 +297,8 @@ def _export_shard_with_state(state: _ExportWorkerState, task: _ShardExportTask) 
         headers_region = _read_projected_headers(state, task.spatial_slices, hdr_slices)
 
     traces_written = 0
-    row_cursors = task.shard_row_start.copy()
-    blocks = iter_shard_blocks(layout, task.shard_spatial, live_blocks, config.geometry.shape[-1])
+    row_cursors = task.row_start.copy()
+    blocks = iter_shard_blocks(layout, task.spatial_index, live_blocks, config.geometry.shape[-1])
     fd = os.open(config.output_path, os.O_WRONLY)
     try:
         for block_slices, fetched in blocks:
@@ -326,16 +326,16 @@ def _export_shard_with_state(state: _ExportWorkerState, task: _ShardExportTask) 
 
 def _run_export_tasks(
     plan: PoolPlan,
-    tasks: Iterator[_ShardExportTask],
+    tasks: Iterator[_ExportTask],
     config: _ExportWorkerConfig,
     zarr_group: zarr_Group,
 ) -> int:
     """Choose spawn vs sequential in-process execution before starting; never retry failed writes."""
-    job = PoolJob(config, _build_export_worker_state, _export_shard_with_state)
+    job = PoolJob(config, _build_export_worker_state, _export_column)
     local = partial(_build_export_worker_state, config, zarr_group=zarr_group)
     expected = 0
 
-    def counted_tasks() -> Iterator[_ShardExportTask]:
+    def counted_tasks() -> Iterator[_ExportTask]:
         nonlocal expected
         for task in tasks:
             expected += task.live_traces
@@ -387,7 +387,7 @@ def _resolve_sharded_store(
     return default_variable_name, data_array, spec
 
 
-def try_export_sharded_to_segy(
+def try_stream_to_segy(
     segy_spec: SegySpec,
     input_path: MDIOStore,
     output_path: Path,
@@ -440,7 +440,7 @@ def try_export_sharded_to_segy(
     if trace_mask.shape != data_array.shape[:-1] or header_array.shape != trace_mask.shape:
         msg = f"Shape mismatch: samples {data_array.shape}, headers {header_array.shape}, mask {trace_mask.shape}."
         raise ValueError(msg)
-    planner = _ShardTaskPlanner(trace_mask, selection_mask, codec_spec.shard_shape[:-1])
+    planner = _ExportTaskPlanner(trace_mask, selection_mask, codec_spec.shard_shape[:-1])
     base_offset = len(file_header)
     trace = factory.spec.trace
     trace_byte_size = trace.itemsize

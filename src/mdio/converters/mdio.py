@@ -14,7 +14,7 @@ from mdio.api.io import open_mdio
 from mdio.core.config import MDIOSettings
 from mdio.segy._obstore import resolve_mdio_store
 from mdio.segy._obstore import resolve_obstore_client
-from mdio.segy._shard_exporter import try_export_sharded_to_segy
+from mdio.segy._shard_exporter import try_stream_to_segy
 from mdio.segy.blocked_io import to_segy
 from mdio.segy.creation import concat_files
 from mdio.segy.creation import mdio_spec_to_segy
@@ -100,7 +100,7 @@ def mdio_to_segy(
     with staged_local_segy_path(local_output_path) as staged_path:
         expected_bytes = None
         if use_obstore:
-            expected_bytes = try_export_sharded_to_segy(
+            expected_bytes = try_stream_to_segy(
                 segy_spec=segy_spec,
                 input_path=input_store,
                 output_path=staged_path,

@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from mdio.segy._export_plan import _ShardTaskPlanner
+from mdio.segy._export_plan import _ExportTaskPlanner
 
 if TYPE_CHECKING:
     import pytest
@@ -21,7 +21,7 @@ def test_shard_masks_and_oversized_window_warning(caplog: pytest.LogCaptureFixtu
     selected[2:4] = False
     live[-1, -1] = False
     expected = live & selected
-    planner = _ShardTaskPlanner(live, selected, (2, 3), window_bytes=10)
+    planner = _ExportTaskPlanner(live, selected, (2, 3), window_bytes=10)
     tasks = list(planner)
     assert sum(task.live_traces for task in tasks) == expected.sum()
     assert len(caplog.records) == 1
@@ -36,7 +36,7 @@ def test_shard_masks_and_oversized_window_warning(caplog: pytest.LogCaptureFixtu
             assert len(task.packed_mask) == 1
 
     caplog.clear()
-    list(_ShardTaskPlanner(live, selected, (2, 3), window_bytes=14))
+    list(_ExportTaskPlanner(live, selected, (2, 3), window_bytes=14))
     assert not caplog.records
 
 
@@ -45,10 +45,10 @@ def test_planning_streams_mask_windows() -> None:
     live = np.ones((8, 8), dtype=bool)
     mask = Mock(shape=live.shape, chunks=(2, 2))
     mask.__getitem__ = Mock(side_effect=live.__getitem__)
-    planner = _ShardTaskPlanner(mask, None, (2, 2), window_bytes=16)
+    planner = _ExportTaskPlanner(mask, None, (2, 2), window_bytes=16)
     tasks = iter(planner)
     first = next(tasks)
-    assert first.shard_spatial == (0, 0)
+    assert first.spatial_index == (0, 0)
     mask.__getitem__.assert_called_once_with((slice(0, 2), slice(0, 8)))
     remaining = list(tasks)
     assert len(remaining) == 15
