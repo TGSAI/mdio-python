@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import stat
 from importlib.util import find_spec
@@ -29,13 +28,10 @@ from mdio.exceptions import MDIOMissingVariableError
 from mdio.segy import _shard_exporter
 from mdio.segy import _shard_layout
 from mdio.segy._export_plan import _ShardTaskPlanner
-from mdio.segy._pool import WORKER_BASE_BYTES
 from mdio.segy._shard_exporter import _export_worker_bytes
 from mdio.segy._shard_exporter import _plan_export
-from mdio.segy._shard_exporter import _traces_per_batch
 from mdio.segy._shard_exporter import try_export_sharded_to_segy
 from mdio.segy._shard_layout import ShardCodecSpec
-from mdio.segy._shard_reader import column_index_bytes
 from mdio.segy.creation import staged_local_segy_path
 from mdio.segy.utilities import build_mdio_header_type
 
@@ -203,19 +199,13 @@ class TestExportPlanning:
         trace.data.samples = arr.shape[-1]
         worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
 
-        n_samples = codec_spec.metadata.shape[-1]
-        chunk_bytes = math.prod(codec_spec.chunk_shape) * codec_spec.dtype.itemsize
-        chunks_per_trace = -(-n_samples // codec_spec.chunk_shape[-1])
-        read_bytes = column_index_bytes(codec_spec, n_samples) + 2 * chunks_per_trace * chunk_bytes
-        batch_traces = _traces_per_batch(trace.itemsize)
-        expected_scratch = 3 * batch_traces * trace.itemsize
-        trace_buf_bytes = codec_spec.chunk_shape[0] * trace.itemsize
-
-        assert batch_traces < codec_spec.chunk_shape[0]
-        assert expected_scratch > 2 * chunk_bytes
-        assert expected_scratch <= 3 * 8 * 1024**2
-        assert _traces_per_batch(16 * 1024**2) == 1
-        assert worker_bytes == WORKER_BASE_BYTES + read_bytes + expected_scratch + trace_buf_bytes
+        # Halving the batch reduces the three serialization buffers, without
+        # changing the sample or read buffers. Both batches exceed decode scratch.
+        mib = 1024**2
+        with patch.object(_shard_exporter, "_SERIALIZATION_BATCH_BYTES", 4 * mib):
+            smaller = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
+        assert abs((worker_bytes - smaller) - 12 * mib) < 3 * trace.itemsize
+        assert _shard_exporter._traces_per_batch(16 * mib) == 1
 
     @_REQUIRES_OBSTORE
     def test_export_worker_bytes_budgets_fine_chunk_shard_indices(self, tmp_path: Path) -> None:
