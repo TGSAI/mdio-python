@@ -472,6 +472,37 @@ class TestShardedExportParity:
 class TestShardedExportFallbacks:
     """End-to-end dispatch and fallback tests that run across POSIX and Windows."""
 
+    @_REQUIRES_OBSTORE
+    @_REQUIRES_PWRITE
+    def test_unsigned_samples_use_cf_decoding(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Signed storage of unsigned samples must export 65535, not -1."""
+        spec = _make_spec(_3D_FIELDS)
+        src, mdio_dir = _build_mdio(
+            tmp_path,
+            "unsigned",
+            spec,
+            header_columns=_make_3d_headers([1, 2], [10, 11]),
+            n_samples=8,
+            template_name="PostStack3DTime",
+            chunk_shape=(2, 2, 4),
+            shard_shape=(2, 2, 8),
+            samples=np.full((4, 8), 65535, dtype=np.float32),
+        )
+        group = zarr.open_group(mdio_dir, mode="r+")
+        group.create_array(
+            "amplitude",
+            data=np.full((2, 2, 8), -1, dtype=np.int16),
+            chunks=(2, 2, 4),
+            shards=(2, 2, 8),
+            dimension_names=("inline", "crossline", "time"),
+            attributes={"_Unsigned": "true"},
+            overwrite=True,
+        )
+        output = tmp_path / "decoded.sgy"
+        mdio_to_segy(spec, mdio_dir, output, client="obstore")
+        assert "CF mask/scale coding" in caplog.text
+        assert output.read_bytes() == src.read_bytes()
+
     def test_non_default_client_computes_mask_and_blocks(self, tmp_path: Path) -> None:
         """Both graphs use the requested client; a local export ignores the ambient client too."""
         if distributed is None:

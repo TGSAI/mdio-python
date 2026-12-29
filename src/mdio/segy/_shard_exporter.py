@@ -67,7 +67,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_UNSUPPORTED_CF_ATTR_KEYS = ("scale_factor", "add_offset", "missing_value")
+_UNSUPPORTED_CF_ATTR_KEYS = ("scale_factor", "add_offset", "missing_value", "_Unsigned")
 _FILL_FLOATS = (struct.Struct("<f"), struct.Struct("<d"))
 # Fetch headers per live inner block instead of the full shard bounding box when live block fill
 # density falls below 50%, avoiding read amplification on sparse selection masks.
