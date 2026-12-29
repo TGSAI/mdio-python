@@ -24,7 +24,7 @@ from mdio import mdio_to_segy
 from mdio import segy_to_mdio
 from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.builder.template_registry import TemplateRegistry
-from mdio.segy._shard_exporter import try_export_sharded_to_segy
+from mdio.segy._shard_exporter import try_stream_to_segy
 
 try:
     import distributed
@@ -151,7 +151,7 @@ def _assert_export_parity(
 ) -> tuple[Path, Path]:
     fast_sgy = tmp_path / f"{tag}_fast.sgy"
     dask_sgy = tmp_path / f"{tag}_dask.sgy"
-    expected_bytes = try_export_sharded_to_segy(segy_spec, UPath(mdio_path), fast_sgy, selection_mask)
+    expected_bytes = try_stream_to_segy(segy_spec, UPath(mdio_path), fast_sgy, selection_mask)
     assert expected_bytes is not None
     mdio_to_segy(segy_spec, mdio_path, dask_sgy, selection_mask=selection_mask)
     assert expected_bytes == fast_sgy.stat().st_size == dask_sgy.stat().st_size
@@ -472,7 +472,7 @@ class TestShardedExportParity:
             "mdio.segy._pool.mp.current_process",
             return_value=SimpleNamespace(daemon=True, pid=os.getpid()),
         ):
-            assert try_export_sharded_to_segy(spec, UPath(mdio_dir), daemon_out) == src_sgy.stat().st_size
+            assert try_stream_to_segy(spec, UPath(mdio_dir), daemon_out) == src_sgy.stat().st_size
         assert _sha256(daemon_out) == _sha256(src_sgy)
 
 
@@ -596,7 +596,7 @@ class TestShardedExportFallbacks:
             mock_layout.assert_not_called()
 
         fsspec_out = tmp_path / "fsspec_out.sgy"
-        with patch("mdio.converters.mdio.try_export_sharded_to_segy") as mock_fast:
+        with patch("mdio.converters.mdio.try_stream_to_segy") as mock_fast:
             mdio_to_segy(spec, mdio_dir, fsspec_out)
             mock_fast.assert_not_called()
         assert _sha256(fsspec_out) == _sha256(src_sgy)

@@ -1,7 +1,7 @@
-"""Zarr v3 sharding layout inspection, sync codec transforms, and ``obstore`` store resolution.
+"""Zarr v3 layout inspection, sync codec transforms, and ``obstore`` store resolution.
 
 Isolates all private Zarr v3 codec/chunk-utils internals so both streaming shard ingestion
-(:mod:`mdio.segy._shard_writer`) and streaming shard export (:mod:`mdio.segy._shard_exporter`)
+(:mod:`mdio.segy._shard_writer`) and streaming SEG-Y export (:mod:`mdio.segy._shard_exporter`)
 share one guarded compatibility boundary.
 """
 
@@ -42,12 +42,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Direct sharded I/O tiles at least one spatial axis plus the trailing vertical/sample axis.
+# Direct I/O tiles at least one spatial axis plus the trailing vertical/sample axis.
 _MIN_SHARD_NDIM = 2
 
 
 class IneligibleShardLayoutError(RuntimeError):
-    """An array or its backing store cannot support direct shard I/O."""
+    """An array or its backing store cannot support direct I/O."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,24 +56,49 @@ class ShardGeometry:
 
     shape: tuple[int, ...]
     chunk_shape: tuple[int, ...]
-    shard_shape: tuple[int, ...]
+    shard_shape: tuple[int, ...] | None
     dtype: np.dtype[np.generic]
+
+    @property
+    def spatial_block(self) -> tuple[int, ...]:
+        """Spatial footprint of one storage object, independent of the sample axis."""
+        return (self.shard_shape or self.chunk_shape)[:-1]
 
 
 @dataclass(frozen=True, slots=True)
-class ShardCodecSpec:
-    """Zarr v3 codecs and storage for a validated sharded array."""
+class ChunkCodecSpec:
+    """Zarr v3 codecs for a standalone chunk or an inner chunk of a shard."""
 
     store: ZarrLocalStore | ZarrObjectStore[Any]
     chunk_shape: tuple[int, ...]
-    shard_shape: tuple[int, ...]
-    chunks_per_shard: tuple[int, ...]
     dtype: np.dtype[np.generic]
     fill_value: Any
     metadata: ArrayV3Metadata
     chunk_spec: ArraySpec
-    index_spec: ArraySpec
     inner_transform: ChunkTransform
+
+    @property
+    def geometry(self) -> ShardGeometry:
+        """Return only the planning fields, excluding process-local codecs and storage handles."""
+        return ShardGeometry(self.metadata.shape, self.chunk_shape, self.metadata.shards, self.dtype)
+
+    @staticmethod
+    def for_export(data_array: zarr_Array[Any]) -> ChunkCodecSpec | None:
+        """Check direct read eligibility before starting workers or writing output."""
+        try:
+            return _build_codec_spec(data_array, read_only=True)
+        except IneligibleShardLayoutError as exc:
+            logger.warning("%s; falling back to standard Dask export.", exc)
+            return None
+
+
+@dataclass(frozen=True, slots=True)
+class ShardCodecSpec(ChunkCodecSpec):
+    """Additional index and range information for a sharded array."""
+
+    shard_shape: tuple[int, ...]
+    chunks_per_shard: tuple[int, ...]
+    index_spec: ArraySpec
     index_transform: ChunkTransform
     raw_index_bytes: int
     expected_index_size: int
@@ -82,16 +107,11 @@ class ShardCodecSpec:
     def from_array(cls, data_array: zarr_Array[Any], *, read_only: bool = False) -> ShardCodecSpec | None:
         """Check direct I/O eligibility without creating a client or local directories."""
         try:
-            return _build_codec_spec(data_array, read_only=read_only)
+            return _require_shard_spec(data_array, read_only=read_only)
         except IneligibleShardLayoutError as exc:
             if data_array.shards is not None and data_array.ndim >= _MIN_SHARD_NDIM:
                 logger.warning("%s; falling back to standard Zarr %s.", exc, "reads" if read_only else "writes")
             return None
-
-    @property
-    def geometry(self) -> ShardGeometry:
-        """Return only the planning fields, excluding process-local codecs and storage handles."""
-        return ShardGeometry(self.metadata.shape, self.chunk_shape, self.shard_shape, self.dtype)
 
     def num_time_shards(self, n_samples: int) -> int:
         """Return the number of shards covering ``n_samples`` along the trailing sample axis."""
@@ -102,72 +122,87 @@ def _validate_array_layout(
     data_array: zarr_Array[Any],
     *,
     read_only: bool,
-) -> tuple[ArrayV3Metadata, ShardingCodec]:
-    """Validate Zarr v3 metadata, array config, and sharding codec for direct shard I/O."""
+) -> ArrayV3Metadata:
+    """Validate Zarr v3 metadata and array config shared by both direct readers."""
     if not _ZARR_INTERNALS_AVAILABLE:
-        msg = f"Zarr v3 shard-assembly internals unavailable for {data_array.name!r}"
+        msg = f"Zarr v3 codec internals unavailable for {data_array.name!r}"
+        raise IneligibleShardLayoutError(msg)
+
+    if data_array.ndim < _MIN_SHARD_NDIM:
+        msg = f"Array {data_array.name!r} needs at least {_MIN_SHARD_NDIM} dimensions for direct I/O"
         raise IneligibleShardLayoutError(msg)
 
     if read_only and getattr(data_array.config, "read_missing_chunks", True) is False:
-        msg = f"Sharded array {data_array.name!r} disables read_missing_chunks"
+        msg = f"Array {data_array.name!r} disables read_missing_chunks"
         raise IneligibleShardLayoutError(msg)
 
     metadata = data_array.metadata
     if not isinstance(metadata, ArrayV3Metadata):
         msg = f"Array {data_array.name!r} does not use Zarr v3 metadata"
         raise IneligibleShardLayoutError(msg)
-    if len(metadata.codecs) != 1 or metadata.storage_transformers or data_array.config.order != "C":
+    if metadata.storage_transformers or data_array.config.order != "C":
         msg = (
-            f"Sharded array {data_array.name!r} uses unsupported metadata/layout (codecs={len(metadata.codecs)}, "
+            f"Array {data_array.name!r} uses unsupported metadata/layout (codecs={len(metadata.codecs)}, "
             f"storage_transformers={bool(metadata.storage_transformers)}, order={data_array.config.order})"
         )
         raise IneligibleShardLayoutError(msg)
 
-    codec = metadata.codecs[0]
-    if not isinstance(codec, ShardingCodec):
-        msg = f"Array {data_array.name!r} uses {type(codec).__name__} instead of ShardingCodec"
-        raise IneligibleShardLayoutError(msg)
-    if codec.index_location != "end":
-        msg = f"Sharded array {data_array.name!r} uses a non-trailing index"
+    # Zarr reports no shards for a sharding codec wrapped in other codecs. Do not
+    # mistake that unsupported layout for a column of standalone chunks.
+    if len(metadata.codecs) > 1 and any(isinstance(codec, ShardingCodec) for codec in metadata.codecs):
+        msg = f"Array {data_array.name!r} combines sharding with additional outer codecs"
         raise IneligibleShardLayoutError(msg)
 
-    return metadata, codec
+    return metadata
 
 
-def _build_codec_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ShardCodecSpec:
-    """Validate metadata and evolve inner/index codecs purely in memory (no store I/O)."""
-    shard_shape = data_array.shards
-    if shard_shape is None:
+def _require_shard_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ShardCodecSpec:
+    """Keep the shard-only writer ineligible for unsharded arrays, even without obstore."""
+    if data_array.shards is None:
         msg = f"Array {data_array.name!r} is unsharded"
         raise IneligibleShardLayoutError(msg)
-    if data_array.ndim < _MIN_SHARD_NDIM:
-        msg = f"Array {data_array.name!r} needs at least {_MIN_SHARD_NDIM} dimensions for direct shard I/O"
+    spec = _build_codec_spec(data_array, read_only=read_only)
+    if not isinstance(spec, ShardCodecSpec):
+        msg = f"Array {data_array.name!r} lacks a supported sharding codec"
         raise IneligibleShardLayoutError(msg)
+    return spec
+
+
+def _build_codec_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ChunkCodecSpec:
+    """Validate metadata and evolve chunk and optional index codecs without store I/O."""
     require_obstore()
     store = data_array.store
     if not isinstance(store, (ZarrLocalStore, ZarrObjectStore)):
         msg = f"Array {data_array.name!r} requires an obstore-compatible Zarr store, got {type(store).__name__}"
         raise IneligibleShardLayoutError(msg)
 
-    metadata, codec = _validate_array_layout(data_array, read_only=read_only)
+    metadata = _validate_array_layout(data_array, read_only=read_only)
     try:
-        chunk_shape = tuple(codec.chunk_shape)
-        chunks_per_shard = tuple(s // c for s, c in zip(shard_shape, chunk_shape, strict=True))
-        prototype = default_buffer_prototype()
+        chunk_shape = metadata.chunks
         chunk_spec = ArraySpec(
             shape=chunk_shape,
             dtype=metadata.dtype,
             fill_value=metadata.fill_value,
             config=data_array.config,
-            prototype=prototype,
+            prototype=default_buffer_prototype(),
         )
+        inner_transform = ChunkTransform(codecs=evolve_codecs(metadata.inner_codecs, chunk_spec))
+        shard_shape = metadata.shards
+        if shard_shape is None:
+            return ChunkCodecSpec(
+                store, chunk_shape, data_array.dtype, data_array.fill_value, metadata, chunk_spec, inner_transform
+            )
+        codec = metadata.codecs[0]
+        if not isinstance(codec, ShardingCodec) or codec.index_location != "end":
+            msg = f"Sharded array {data_array.name!r} requires a single sharding codec with a trailing index"
+            raise IneligibleShardLayoutError(msg)
+        chunks_per_shard = tuple(s // c for s, c in zip(shard_shape, chunk_shape, strict=True))
         index_spec = codec._get_index_chunk_spec(chunks_per_shard)
         raw_index_bytes = math.prod(index_spec.shape) * index_spec.dtype.to_native_dtype().itemsize
-        inner_transform = ChunkTransform(codecs=evolve_codecs(codec.codecs, chunk_spec))
         index_transform = ChunkTransform(codecs=evolve_codecs(codec.index_codecs, index_spec))
         expected_index_size = index_transform.compute_encoded_size(raw_index_bytes, index_spec)
     except (TypeError, AttributeError, NotImplementedError) as exc:
-        msg = f"Direct shard assembly unavailable for {data_array.name!r} ({exc})"
+        msg = f"Direct codec processing unavailable for {data_array.name!r} ({exc})"
         raise IneligibleShardLayoutError(msg) from exc
 
     if not isinstance(expected_index_size, int) or expected_index_size <= 0:
@@ -192,12 +227,57 @@ def _build_codec_spec(data_array: zarr_Array[Any], *, read_only: bool) -> ShardC
 
 
 @dataclass(frozen=True, slots=True)
-class ShardLayout:
+class ChunkLayout:
+    """Worker-local codec and storage handles shared by both direct readers."""
+
+    spec: ChunkCodecSpec
+    object_store: ObjectStore
+    key_prefix: str
+
+    @staticmethod
+    def open_for_export(data_array: zarr_Array[Any], expected: ShardGeometry) -> ChunkLayout:
+        """Bind the planned reader to the worker's store."""
+        if expected.shard_shape is not None:
+            return ShardLayout.open(data_array, expected, read_only=True)
+        spec = _build_codec_spec(data_array, read_only=True)
+        store = ChunkLayout._open_store(data_array, spec, expected, read_only=True)
+        return ChunkLayout(spec, store, data_array.store_path.path.strip("/"))
+
+    @staticmethod
+    def _open_store(
+        data_array: zarr_Array[Any],
+        spec: ChunkCodecSpec,
+        expected: ShardGeometry,
+        *,
+        read_only: bool,
+    ) -> ObjectStore:
+        """Validate the worker's array and planned geometry before opening its store."""
+        if spec.geometry != expected:
+            kind = "Chunk" if expected.shard_shape is None else "Shard"
+            msg = f"{kind} layout changed for {data_array.name!r}: expected {expected}, got {spec.geometry}."
+            raise RuntimeError(msg)
+        if isinstance(spec.store, ZarrLocalStore):
+            store: ObjectStore = get_obstore().store.LocalStore(prefix=spec.store.root, mkdir=not read_only)
+        else:
+            store = spec.store.store
+        return store
+
+    def chunk_path(self, spatial: tuple[int, ...], depth: int) -> str:
+        """Encode a storage object key using the array's declared key encoding."""
+        key = self.spec.metadata.encode_chunk_key((*spatial, depth))
+        return f"{self.key_prefix}/{key}" if self.key_prefix else key
+
+    def decode_chunk(self, raw: bytes | bytearray | memoryview) -> NDArray[Any]:
+        """Decode one standalone or inner chunk from its encoded bytes."""
+        buf = self.spec.chunk_spec.prototype.buffer.from_bytes(raw)
+        return self.spec.inner_transform.decode_chunk(buf, self.spec.chunk_spec).as_numpy_array()
+
+
+@dataclass(frozen=True, slots=True)
+class ShardLayout(ChunkLayout):
     """Worker-local binding of a validated sharding specification to an open store."""
 
     spec: ShardCodecSpec
-    object_store: ObjectStore
-    key_prefix: str
 
     @classmethod
     def open(
@@ -208,14 +288,8 @@ class ShardLayout:
         read_only: bool = False,
     ) -> ShardLayout:
         """Validate the worker's array and planned geometry before opening its store."""
-        spec = _build_codec_spec(data_array, read_only=read_only)
-        if spec.geometry != expected:
-            msg = f"Shard layout changed for {data_array.name!r}: expected {expected}, got {spec.geometry}."
-            raise RuntimeError(msg)
-        if isinstance(spec.store, ZarrLocalStore):
-            store = get_obstore().store.LocalStore(prefix=spec.store.root, mkdir=not read_only)
-        else:
-            store = spec.store.store
+        spec = _require_shard_spec(data_array, read_only=read_only)
+        store = cls._open_store(data_array, spec, expected, read_only=read_only)
         return cls(spec, store, data_array.store_path.path.strip("/"))
 
     def new_index_table(self) -> NDArray[np.uint64]:
@@ -246,8 +320,7 @@ class ShardLayout:
     def column_paths(self, shard_spatial: tuple[int, ...], n_samples: int) -> list[str]:
         """Return object-store keys for all time shards in one spatial shard column."""
         n_time_shards = self.spec.num_time_shards(n_samples)
-        keys = (self.spec.metadata.encode_chunk_key((*shard_spatial, t)) for t in range(n_time_shards))
-        return [f"{self.key_prefix}/{key}" for key in keys] if self.key_prefix else list(keys)
+        return [self.chunk_path(shard_spatial, t) for t in range(n_time_shards)]
 
     def encode_chunk(self, chunk: NDArray[Any]) -> NDArray[Any] | None:
         """Encode one inner chunk, returning ``None`` when elided as empty."""
@@ -281,8 +354,3 @@ class ShardLayout:
         """Decode raw trailing shard index bytes into an ``(*chunks_per_shard, 2)`` array."""
         buf = self.spec.index_spec.prototype.buffer.from_bytes(raw)
         return self.spec.index_transform.decode_chunk(buf, self.spec.index_spec).as_numpy_array()
-
-    def decode_chunk(self, raw: bytes | bytearray | memoryview) -> NDArray[Any]:
-        """Decode one compressed inner chunk from raw shard bytes."""
-        buf = self.spec.chunk_spec.prototype.buffer.from_bytes(raw)
-        return self.spec.inner_transform.decode_chunk(buf, self.spec.chunk_spec).as_numpy_array()

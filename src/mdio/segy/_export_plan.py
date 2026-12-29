@@ -1,4 +1,4 @@
-"""Plan C-order SEG-Y offsets and shard-local masks without materializing the whole grid."""
+"""Plan C-order SEG-Y offsets and column masks without materializing the whole grid."""
 
 from __future__ import annotations
 
@@ -23,12 +23,12 @@ _MASK_READ_WINDOW_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True, slots=True)
-class _ShardExportTask:
-    """Offsets and selected traces for one spatial shard; fully live shards need no bit mask."""
+class _ExportTask:
+    """Offsets and selected traces for one spatial column of chunks or shards."""
 
-    shard_spatial: tuple[int, ...]
+    spatial_index: tuple[int, ...]
     spatial_slices: tuple[slice, ...]
-    shard_row_start: NDArray[np.int64]
+    row_start: NDArray[np.int64]
     live_traces: int
     packed_mask: bytes | None
 
@@ -43,12 +43,12 @@ class _ShardExportTask:
 
 def _window_shape(
     shape: tuple[int, ...],
-    shards: tuple[int, ...],
+    spatial_block: tuple[int, ...],
     mask_chunks: tuple[int, ...] | None,
     window_bytes: int,
 ) -> tuple[int, ...]:
-    """Keep windows contiguous in C order and avoid splitting spatial shards."""
-    for axis, unit in enumerate(shards):
+    """Keep windows contiguous in C order and avoid splitting storage objects."""
+    for axis, unit in enumerate(spatial_block):
         tail = math.prod(shape[axis + 1 :])
         capacity = window_bytes // max(1, tail)
         if capacity < unit and unit == 1 and axis < len(shape) - 1:
@@ -61,27 +61,27 @@ def _window_shape(
         window = (1,) * axis + (step, *shape[axis + 1 :])
         if step * tail > window_bytes:
             logger.warning(
-                "Shard-aligned trace mask window %s requires %d bytes, exceeding the %d-byte target "
-                "(spatial shards %s). Export planning may use additional memory.",
+                "Block-aligned trace mask window %s requires %d bytes, exceeding the %d-byte target "
+                "(spatial block %s). Export planning may use additional memory.",
                 window,
                 step * tail,
                 window_bytes,
-                shards,
+                spatial_block,
             )
         return window
     raise AssertionError  # pragma: no cover
 
 
 @dataclass(frozen=True, slots=True)
-class _ShardTaskPlanner:
-    """Stream independently verifiable shard tasks in C order."""
+class _ExportTaskPlanner:
+    """Stream spatial column tasks in C order."""
 
     trace_mask: zarr_Array[Any] | NDArray[np.bool_]
     selection_mask: NDArray[np.bool_] | None
-    shards: tuple[int, ...]
+    spatial_block: tuple[int, ...]
     window_bytes: int = _MASK_READ_WINDOW_BYTES
 
-    def __iter__(self) -> Iterator[_ShardExportTask]:
+    def __iter__(self) -> Iterator[_ExportTask]:
         shape = tuple(int(s) for s in self.trace_mask.shape)
         selection = self.selection_mask
         if selection is not None and shape != selection.shape:
@@ -91,7 +91,7 @@ class _ShardTaskPlanner:
             return
 
         chunks = getattr(self.trace_mask, "chunks", None)
-        window_shape = _window_shape(shape, self.shards, chunks, self.window_bytes)
+        window_shape = _window_shape(shape, self.spatial_block, chunks, self.window_bytes)
         offset = 0
         for window in ChunkIterator(shape, window_shape).iter_slices():
             live = np.asarray(self.trace_mask[window], dtype=bool)
@@ -103,16 +103,14 @@ class _ShardTaskPlanner:
                     yield task
             del live  # Release this window before reading the next one.
 
-    def _window_tasks(
-        self, live: NDArray[np.bool_], window: tuple[slice, ...], offset: int
-    ) -> Iterator[_ShardExportTask]:
-        """Assign each shard the exclusive C-order prefix of live traces in each of its rows."""
+    def _window_tasks(self, live: NDArray[np.bool_], window: tuple[slice, ...], offset: int) -> Iterator[_ExportTask]:
+        """Assign each column the exclusive C-order prefix of live traces in each of its rows."""
         counts = np.asarray(live.sum(axis=-1, dtype=np.int64))
         row_start = np.cumsum(counts).reshape(counts.shape)
         row_start -= counts
         row_start += offset
         del counts
-        for block in ChunkIterator(live.shape, self.shards).iter_slices():
+        for block in ChunkIterator(live.shape, self.spatial_block).iter_slices():
             mask = live[block]
             if not mask.any():
                 continue
@@ -120,10 +118,10 @@ class _ShardTaskPlanner:
             outer = block[:-1]
             row_counts = mask.sum(axis=-1, dtype=np.int64)
             live_traces = int(row_counts.sum())
-            yield _ShardExportTask(
-                shard_spatial=tuple(s.start // n for s, n in zip(region, self.shards, strict=True)),
+            yield _ExportTask(
+                spatial_index=tuple(s.start // n for s, n in zip(region, self.spatial_block, strict=True)),
                 spatial_slices=region,
-                shard_row_start=np.array(row_start[outer], copy=True),
+                row_start=np.array(row_start[outer], copy=True),
                 live_traces=live_traces,
                 packed_mask=None if live_traces == mask.size else np.packbits(mask).tobytes(),
             )
