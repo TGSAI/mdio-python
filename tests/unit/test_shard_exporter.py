@@ -183,6 +183,31 @@ class TestExportPlanning:
         assert [task.shard_spatial for task in tasks] == list(np.ndindex(8, 8))
 
     @_REQUIRES_OBSTORE
+    def test_sharded_worker_budgets_batched_serialization_scratch(self, tmp_path: Path) -> None:
+        """A long 2D sharded row bounds serialization scratch instead of scaling with row length."""
+        arr = zarr.create_array(
+            store=tmp_path / "wide.zarr",
+            shape=(8192, 16384),
+            chunks=(8192, 128),
+            shards=(8192, 16384),
+            dtype=np.float32,
+            zarr_format=3,
+        )
+        codec_spec = ShardCodecSpec.from_array(arr, read_only=True)
+        assert codec_spec is not None
+        trace = _make_3d_spec().trace
+        trace.data.samples = arr.shape[-1]
+        worker_bytes = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
+
+        # Halving the batch reduces the three serialization buffers, without
+        # changing the sample or read buffers. Both batches exceed decode scratch.
+        mib = 1024**2
+        with patch.object(_shard_exporter, "_SERIALIZATION_BATCH_BYTES", 4 * mib):
+            smaller = _export_worker_bytes(codec_spec, trace, buffered_header_bytes=0)
+        assert abs((worker_bytes - smaller) - 12 * mib) < 3 * trace.itemsize
+        assert _shard_exporter._traces_per_batch(16 * mib) == 1
+
+    @_REQUIRES_OBSTORE
     def test_export_worker_bytes_budgets_fine_chunk_shard_indices(self, tmp_path: Path) -> None:
         """Fine-chunked shards with large indices are budgeted in per-worker RAM estimation."""
         arr = zarr.create_array(
