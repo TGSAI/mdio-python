@@ -11,11 +11,13 @@ from tqdm.dask import TqdmCallback
 
 from mdio.api.io import _normalize_path
 from mdio.api.io import open_mdio
+from mdio.constants import OBSTORE_CLIENT
 from mdio.core.config import MDIOSettings
 from mdio.segy._obstore import resolve_mdio_store
 from mdio.segy._obstore import resolve_obstore_client
 from mdio.segy._shard_exporter import try_stream_to_segy
 from mdio.segy.blocked_io import to_segy
+from mdio.segy.creation import _LOCAL_PROTOCOLS
 from mdio.segy.creation import concat_files
 from mdio.segy.creation import mdio_spec_to_segy
 from mdio.segy.creation import staged_local_segy_path
@@ -38,6 +40,33 @@ if TYPE_CHECKING:
     from mdio.api.io import MDIOStore
 
 
+def _validate_cloud_output(raw_path: UPath | Path | str, output: UPath, client: object) -> None:
+    """Fail fast on unsupported remote destinations or ambiguous keys before opening any store."""
+    if output.protocol == "memory":
+        msg = (
+            f"SEG-Y output must be a local path, got protocol {output.protocol!r}. "
+            "Cloud output does not support memory:// destinations."
+        )
+        raise ValueError(msg)
+    if client is None or (distributed is not None and isinstance(client, distributed.Client)):
+        msg = (
+            f"SEG-Y output must be a local path, got protocol {output.protocol!r}. "
+            f"Cloud output requires client={OBSTORE_CLIENT!r} and a cloud object key."
+        )
+        raise ValueError(msg)
+    if client != OBSTORE_CLIENT:
+        _resolve_export_client(client)
+    key_part = output.as_posix().split("://", 1)[-1]
+    has_trailing_slash = isinstance(raw_path, str) and raw_path.endswith("/")
+    has_dot_segment = any(part in {".", ".."} for part in output.parts)
+    if not output.name or "//" in key_part or has_trailing_slash or has_dot_segment:
+        msg = (
+            f"Invalid cloud SEG-Y object key {raw_path!r}: destination must be a non-empty key "
+            "without trailing slashes, empty segments ('//'), or dot segments."
+        )
+        raise ValueError(msg)
+
+
 def _resolve_export_client(client: object) -> tuple[bool, distributed.Client | None]:
     """Resolve and validate ``client`` into ``(use_obstore, dask_client)``."""
     if distributed is not None and isinstance(client, distributed.Client):
@@ -58,28 +87,31 @@ def mdio_to_segy(
 
     The input headers are preserved as is, and will be transferred to the output file.
 
-    Input MDIO can be local or cloud based. However, the output SEG-Y will be generated locally.
+    Input MDIO can be local or cloud based. Remote SEG-Y output requires ``client="obstore"``.
+    It never falls back to local staging. A preflight existence check raises ``FileExistsError``
+    if the destination already exists before upload; this does not prevent concurrent writers to
+    the same key (use unique object keys).
+    Local exports raise ``RuntimeError`` if the staged file size is incorrect.
 
     A `selection_mask` can be provided (same shape as spatial grid) to export a subset.
 
     Args:
         segy_spec: The SEG-Y specification to use for the conversion.
         input_path: MDIO path with storage options for the selected backend.
-        output_path: Local SEG-Y file, replaced only after the export succeeds.
+        output_path: Local SEG-Y file or a new cloud object with native storage options.
         selection_mask: Boolean array selecting traces. A shape mismatch or a selection
             with no live traces raises ``ValueError``.
         client: Execution/storage client. ``None`` (default) uses the fsspec backend with Dask's
             local threaded scheduler. Pass ``"obstore"`` to opt into the experimental direct
-            streaming exporter for chunked or sharded Zarr v3 stores. Cloud paths use native obstore
+            streaming exporter for chunked or sharded Zarr v3 stores (raises ``ImportError``
+            if obstore is not installed). Cloud paths use native obstore
             options even when the layout requires a fallback to Dask. Pass a Dask
             ``distributed.Client`` to export across a distributed cluster. The driver and
             all workers must share the output directory at the same absolute path.
             Unsupported string identifiers raise ``ValueError``.
 
-    Raises:  # noqa: DOC502
-        ImportError: if ``obstore`` isn't installed when ``client="obstore"``.
-        RuntimeError: if the staged local file does not have the expected byte count.
-        ValueError: if the output is non-local, the client is unsupported, or the mask is invalid.
+    Raises:
+        ValueError: if the destination, input layout, client or mask is unsupported.
 
     Examples:
         To export an existing local MDIO file to SEG-Y we use the code snippet below. This will
@@ -92,10 +124,19 @@ def mdio_to_segy(
         >>> output_path = UPath("prefix/file.segy")
         >>> mdio_to_segy(input_path, output_path)
     """
-    local_output_path = validate_local_output_path(_normalize_path(output_path))
+    output = _normalize_path(output_path)
+    local_output_path = validate_local_output_path(output) if output.protocol in _LOCAL_PROTOCOLS else None
+    if local_output_path is None:
+        _validate_cloud_output(output_path, output, client)
     input_path = _normalize_path(input_path)
     use_obstore, dask_client = _resolve_export_client(client)
     input_store = resolve_mdio_store(input_path, read_only=True) if use_obstore else input_path
+
+    if local_output_path is None:
+        if try_stream_to_segy(segy_spec, input_store, output, selection_mask) is None:
+            msg = "Cloud SEG-Y output requires an MDIO array eligible for direct obstore export."
+            raise ValueError(msg)
+        return
 
     with staged_local_segy_path(local_output_path) as staged_path:
         expected_bytes = None
