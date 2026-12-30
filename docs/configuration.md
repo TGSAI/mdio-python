@@ -71,11 +71,12 @@ $ export MDIO__GRID__SPARSITY_RATIO_LIMIT=15.0
 
 ### Local and distributed SEG-Y export
 
-`mdio_to_segy` accepts local or remote MDIO input, but the SEG-Y destination must
-be a local path. Remote destinations raise `ValueError` before the input is opened.
-The driver stages output beside the destination and checks its size against the
-SEG-Y headers and selected live traces before atomically replacing the destination.
-A failed export leaves an existing file intact.
+`mdio_to_segy` accepts local or remote MDIO input. By default, the SEG-Y destination
+must be a local path; remote destinations raise `ValueError` before the input is opened
+unless direct cloud streaming is selected with `client="obstore"`.
+For local destinations, the driver stages output beside the destination and checks its
+size against the SEG-Y headers and selected live traces before atomically replacing the
+destination. A failed export leaves an existing file intact.
 
 `segy_to_mdio` marks a new store as incomplete until all samples, trace headers,
 and statistics have been written. Both exporters reject an incomplete store.
@@ -131,16 +132,35 @@ Pass `client="obstore"` to `mdio_to_segy` to stream from eligible Zarr v3
 arrays, regardless of the ingestion backend. For example, existing unsharded
 `PostStack3DTime` arrays with `(128, 128, 128)` chunks need no conversion.
 Workers prefetch whole chunks along the sample axis for unsharded data or
-read indexed byte ranges for sharded data. Both paths write traces directly
+read indexed byte ranges for sharded data. Local exports write traces directly
 to the staged SEG-Y file without temporary block files or concatenation.
 Omit `client` to use the standard Dask exporter.
+
+For direct cloud output, pass `client="obstore"` with a new object key (note
+that `UPath` strips trailing slashes on construction, so pass a full object key).
+Input and output can use different stores and credentials.
+
+```python
+mdio_to_segy(spec, mdio_path, "s3://bucket/exports/survey.sgy", client="obstore")
+```
+
+Workers assemble bounded, ordered trace windows in memory. One obstore writer
+uploads parts concurrently without staging a local file. On slow links with
+large multipart parts, configure both `client_options={"timeout": ...}` and a
+larger `retry_config={"retry_timeout": ...}` on `output_path` so stalled parts
+can complete and retry. MDIO checks for an existing destination before
+uploading; use unique keys because this check does not protect against
+concurrent writers. The writer commits only after all windows succeed. Configure
+storage lifecycle cleanup for incomplete multipart uploads: obstore does not
+expose an explicit abort on its buffered writer.
 
 Direct streaming **ingestion** still requires both sharding and `client="obstore"`.
 Set `MDIO__IMPORT__SAVE_SEGY_FILE_HEADER=1` before ingestion to preserve file
 headers for export. For cloud ingestion, set `MDIO__IMPORT__CLOUD_NATIVE=true`
 for batched header scans.
-Guard multiprocessing import and export calls in scripts with `if __name__ == "__main__":`.
-Single-worker runs, interactive sessions, and daemon workers run sequentially in-process.
+Guard multiprocessing import and local export calls in scripts with `if __name__ == "__main__":`.
+Single-worker runs, interactive sessions, and daemon workers run sequentially in-process
+for those paths (direct cloud export uses in-process worker threads).
 Forking after `obstore` is loaded is unsupported — always use `spawn` when creating your own
 worker processes.
 
@@ -152,11 +172,14 @@ into obstore. `SEGY_STORAGE_OPTIONS` applies only to the SEG-Y input and must
 also match the selected backend.
 
 With `client="obstore"`, cloud MDIO metadata and data use the same native
-store. An ineligible layout falls back to standard Zarr writes or Dask export
-without switching storage backends. Invalid backend options surface as errors.
+store. An ineligible layout falls back to standard Zarr writes or local Dask export
+without switching storage backends. Cloud SEG-Y destinations reject ineligible
+layouts instead of falling back. Invalid backend options surface as errors.
 
-Direct export requires POSIX `pwrite`. Windows and strict Zarr
-missing-chunk reads (`array.read_missing_chunks=False`) use the standard exporter.
+Direct local export requires POSIX `pwrite`; Windows uses the standard Dask
+exporter for local output, while cloud export does not require `pwrite`. Strict
+Zarr missing-chunk reads (`array.read_missing_chunks=False`) fall back to the
+standard exporter for local output and raise `ValueError` for cloud output.
 MDIO streams selected trace masks and offsets to a bounded worker queue. The
 64 MiB mask planning window is a target, not a hard memory limit: if a whole
 chunk- or shard-aligned strip is larger, MDIO logs its size before reading it.

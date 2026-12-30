@@ -24,6 +24,9 @@ from mdio import mdio_to_segy
 from mdio import segy_to_mdio
 from mdio.builder.schemas.v1.stats import SummaryStatistics
 from mdio.builder.template_registry import TemplateRegistry
+from mdio.segy import _cloud_export
+from mdio.segy import _shard_reader
+from mdio.segy._obstore import get_obstore
 from mdio.segy._shard_exporter import try_stream_to_segy
 
 try:
@@ -171,6 +174,74 @@ def _assert_full_and_masked_parity(  # noqa: PLR0913
     assert _sha256(fast_full) == _sha256(src_sgy)
     _, dask_masked = _assert_export_parity(segy_spec, mdio_dir, tmp_path, tag=f"masked_{tag}", selection_mask=mask)
     return dask_masked
+
+
+@_REQUIRES_OBSTORE
+@pytest.mark.parametrize("shards", [(4, 4, 8), None], ids=["sharded", "chunked"])
+def test_cloud_export_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shards: tuple[int, int, int] | None
+) -> None:
+    """Cloud windows may split storage columns, interleave rows, and span multipart boundaries."""
+    spec = _make_spec(_3D_FIELDS)
+    src, mdio_dir = _build_mdio(
+        tmp_path,
+        "cloud",
+        spec,
+        header_columns=_make_3d_headers(range(7), range(9), drop_pred=lambda il, xl: il == 3 and xl < 5),
+        n_samples=11,
+        template_name="PostStack3DTime",
+        chunk_shape=(2, 2, 4),
+        shard_shape=shards,
+    )
+    mask = np.zeros((7, 9), dtype=bool)
+    mask[1:6, 1::2] = True
+    masked = tmp_path / "mask.sgy"
+    mdio_to_segy(spec, mdio_dir, masked, selection_mask=mask)
+
+    obs = get_obstore()
+    store = obs.store.MemoryStore()
+    monkeypatch.delattr(os, "pwrite", raising=False)
+    trace_bytes = 240 + 11 * 4
+    full_plan = _cloud_export._CloudPlan(
+        part_size=1024,
+        upload_concurrency=4,
+        workers=2,
+        window_budget_bytes=18 * trace_bytes,
+        max_window_traces=18,
+        target_window_traces=9,
+    )
+    masked_plan = _cloud_export._CloudPlan(
+        part_size=1024,
+        upload_concurrency=2,
+        workers=2,
+        window_budget_bytes=3 * trace_bytes,
+        max_window_traces=3,
+        target_window_traces=2,
+    )
+    with (
+        patch.object(_cloud_export, "_plan_cloud_resources", return_value=full_plan),
+        patch.object(obs.store, "from_url", return_value=store) as from_url,
+        patch("mdio.converters.mdio.staged_local_segy_path", side_effect=AssertionError),
+        patch("mdio.converters.mdio._export_with_dask", side_effect=AssertionError),
+        patch.object(_shard_reader, "_read_index", wraps=_shard_reader._read_index) as read_index,
+    ):
+        output = UPath("s3://bucket/survey#1/out.sgy", region="us-west-2")
+        mdio_to_segy(spec, mdio_dir, output, client="obstore")
+        from_url.assert_called_once_with("s3://bucket/survey%231", region="us-west-2")
+        assert bytes(obs.get(store, "out.sgy").bytes()) == src.read_bytes()
+        if shards is not None:
+            # 2x3 spatial shards x 2 time shards = 12 shard objects; cached across split windows.
+            assert read_index.call_count <= 12
+
+    monkeypatch.setattr(_cloud_export, "_MIN_PART_BYTES", 1)  # Force a mask count before upload.
+    with (
+        patch.object(_cloud_export, "_plan_cloud_resources", return_value=masked_plan),
+        patch.object(obs.store, "from_url", return_value=store),
+        patch("mdio.converters.mdio.staged_local_segy_path", side_effect=AssertionError),
+        patch("mdio.converters.mdio._export_with_dask", side_effect=AssertionError),
+    ):
+        mdio_to_segy(spec, mdio_dir, "gs://bucket/masked.sgy", selection_mask=mask, client="obstore")
+        assert bytes(obs.get(store, "masked.sgy").bytes()) == masked.read_bytes()
 
 
 @_REQUIRES_OBSTORE

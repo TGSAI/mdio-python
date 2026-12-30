@@ -88,7 +88,7 @@ class ChunkCodecSpec:
         try:
             return _build_codec_spec(data_array, read_only=True)
         except IneligibleShardLayoutError as exc:
-            logger.warning("%s; falling back to standard Dask export.", exc)
+            logger.warning("Direct obstore export unavailable: %s.", exc)
             return None
 
 
